@@ -99,3 +99,14 @@ test("session store: a usable setting is split, an unusable one is logged and ig
   fs.rmSync(acc);
   assert.strictEqual(globalThis.__ccStore(), undefined);
 });
+
+test("hook.log that exists with mode 644 is tightened to 600 by the next write", async () => {
+  fs.mkdirSync(path.dirname(LOG), { recursive: true });
+  fs.writeFileSync(LOG, "old line\n", { mode: 0o644 });
+  fs.chmodSync(LOG, 0o644);
+  request("local_a", 31);
+  globalThis.__ccRestart = async () => false;
+  await hook.restartPending();
+  assert.match(readLog(), /given up/);
+  assert.strictEqual(fs.statSync(LOG).mode & 0o777, 0o600);
+});

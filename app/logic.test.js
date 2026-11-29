@@ -558,3 +558,40 @@ test("acct <name> finds the token by its key in tokens.enc, or in the envFile wh
   fs.writeFileSync(dotenv, "CC_TOKEN_CR=fake-cr\n");
   assert.strictEqual(acctIn(own, SID, "cr").status, 0);
 });
+
+test("log(): an existing hook.log with mode 644 is tightened to 600 by the next write", () => {
+  const f = path.join(HOME, "state/hook.log");
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, "old\n");
+  fs.chmodSync(f, 0o644);
+  logic.log("new line");
+  assert.strictEqual(fs.statSync(f).mode & 0o777, 0o600);
+  assert.match(fs.readFileSync(f, "utf8"), /old\n.*new line/);
+});
+
+test("writeAtomic: an explicit mode wins over the mode of the file it replaces; without one the old mode stays", () => {
+  const f = path.join(HOME, "wa-mode.json");
+  fs.writeFileSync(f, "{}");
+  fs.chmodSync(f, 0o644);
+  logic.writeAtomic(f, "1", 0o600);
+  assert.strictEqual(fs.statSync(f).mode & 0o777, 0o600);
+  fs.chmodSync(f, 0o640);
+  logic.writeAtomic(f, "2");
+  assert.strictEqual(fs.statSync(f).mode & 0o777, 0o640);
+  assert.strictEqual(fs.readFileSync(f, "utf8"), "2");
+});
+
+test("writeAtomic: a symlink planted at a guessable temp name is not written through", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-link-"));
+  const victim = path.join(dir, "victim");
+  fs.writeFileSync(victim, "keep");
+  const f = path.join(dir, "data.json");
+  const realNow = Date.now;
+  Date.now = () => 1;
+  try {
+    fs.symlinkSync(victim, path.join(dir, `.data.json.${process.pid}.1.tmp`));
+    logic.writeAtomic(f, "new", 0o600);
+  } finally { Date.now = realNow; }
+  assert.strictEqual(fs.readFileSync(victim, "utf8"), "keep");
+  assert.strictEqual(fs.readFileSync(f, "utf8"), "new");
+});

@@ -21,7 +21,8 @@ function logic() {
 function log(msg) {
   try {
     fs.mkdirSync(path.join(HOME, "state"), { recursive: true });
-    fs.appendFileSync(path.join(HOME, "state/hook.log"), `${new Date().toISOString()} ${msg}\n`);
+    const fd = fs.openSync(path.join(HOME, "state/hook.log"), "a", 0o600);
+    try { fs.fchmodSync(fd, 0o600); fs.writeSync(fd, `${new Date().toISOString()} ${msg}\n`); } finally { fs.closeSync(fd); }
   } catch {}
 }
 

@@ -4,6 +4,7 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const crypto = require("crypto");
 
 // Code lives here; the user's accounts, tokens and state live in HOME (~/.claude-accounts).
 const DIR = __dirname;
@@ -27,7 +28,11 @@ const DESKTOP_IDENTITY = [
 ];
 
 function log(msg) {
-  try { fs.mkdirSync(path.dirname(LOG), { recursive: true }); fs.appendFileSync(LOG, `${new Date().toISOString()} ${msg}\n`); } catch {}
+  try {
+    fs.mkdirSync(path.dirname(LOG), { recursive: true });
+    const fd = fs.openSync(LOG, "a", 0o600);
+    try { fs.fchmodSync(fd, 0o600); fs.writeSync(fd, `${new Date().toISOString()} ${msg}\n`); } finally { fs.closeSync(fd); }
+  } catch {}
 }
 
 function readJson(file, fallback) {
@@ -45,13 +50,15 @@ function readObject(file) {
 }
 
 // Write next to the target and rename over it, so a reader never sees half a file and a crash
-// never leaves it truncated. Keeps the mode of the file it replaces (a symlink is followed).
-function writeAtomic(file, text, mode = 0o600) {
+// never leaves it truncated. Without `mode` it keeps the mode of the file it replaces (a symlink is
+// followed), 600 for a new file; an explicit `mode` wins. The temp file is created exclusively under a random name.
+function writeAtomic(file, text, mode) {
   let target = file;
-  try { target = fs.realpathSync(file); mode = fs.statSync(target).mode & 0o7777; } catch {}
-  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.${Date.now()}.tmp`);
+  try { target = fs.realpathSync(file); if (mode === undefined) mode = fs.statSync(target).mode & 0o7777; } catch {}
+  if (mode === undefined) mode = 0o600;
+  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${crypto.randomBytes(8).toString("hex")}.tmp`);
   try {
-    fs.writeFileSync(tmp, text, { mode });
+    fs.writeFileSync(tmp, text, { mode, flag: "wx" });
     fs.chmodSync(tmp, mode);
     fs.renameSync(tmp, target);
   } catch (e) {

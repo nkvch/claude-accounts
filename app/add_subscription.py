@@ -113,6 +113,7 @@ def log(text, typed=()):
             clean = clean.replace(t, "<typed text masked>")
     clean = TOKEN.sub("sk-ant-oat01-<masked>", re.sub(r"(code_challenge|state)=[^&\s]+", r"\1=…", clean))
     fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "a") as fh:
         fh.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')}\n{clean}\n")
 

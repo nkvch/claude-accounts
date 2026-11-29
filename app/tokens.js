@@ -18,7 +18,7 @@ function parseDotenv(text) {
   const tokens = {};
   const other = [];
   for (const line of text.split("\n")) {
-    const m = /^(CC_TOKEN_[A-Za-z0-9_]*)=(.*)$/.exec(line);
+    const m = /^(?:export\s+)?(CC_TOKEN_[A-Za-z0-9_]*)=(.*)$/.exec(line);
     if (m) tokens[m[1]] = m[2].trim().replace(/^["']|["']$/g, "");
     else if (line.trim() && !line.trim().startsWith("#")) other.push(line);
   }
@@ -78,12 +78,21 @@ function consumeIncoming({ home, getCrypt, log }) {
   for (const name of names) {
     const file = path.join(dir, name);
     try {
-      const st = fs.lstatSync(file);
-      if (!KEY.test(name) || !st.isFile() || st.size > MAX_DROP_BYTES || st.uid !== process.getuid()) {
+      let token;
+      if (KEY.test(name)) {
+        let fd;
+        try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch { fd = undefined; }
+        if (fd !== undefined) {
+          try {
+            const st = fs.fstatSync(fd);
+            if (st.isFile() && st.size <= MAX_DROP_BYTES && st.uid === process.getuid()) token = fs.readFileSync(fd, "utf8").trim();
+          } finally { fs.closeSync(fd); }
+        }
+      }
+      if (token === undefined) {
         say(name, `incoming token "${name}" ignored: not a regular file of this user with a token key as its name`);
         continue;
       }
-      const token = fs.readFileSync(file, "utf8").trim();
       if (!token) { say(name, `incoming token ${name} ignored: empty`); continue; }
       const store = readStore(home);
       if (name in store) { say(name, `incoming token ${name} ignored: the store already has that key`); continue; }

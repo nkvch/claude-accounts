@@ -240,3 +240,22 @@ test("with an envFile in accounts.json the dotenv file is read as before, no dec
   assert.strictEqual(env.CLAUDE_CODE_OAUTH_TOKEN, SECRET_A);
   assert.strictEqual(env.CC_ACCOUNT, "w");
 });
+
+test("an `export CC_TOKEN_X=` line is migrated and does not stay in tokens.env", () => {
+  const { home, log } = freshHome();
+  wr(home, "tokens.env", `export CC_TOKEN_A=${SECRET_A}\nexport CC_TOKEN_B="${SECRET_B}"\n`);
+  tokens.migrate({ home, getCrypt: getReal, log });
+  assert.strictEqual(realCrypt.decrypt(enc(home).CC_TOKEN_A), SECRET_A);
+  assert.strictEqual(realCrypt.decrypt(enc(home).CC_TOKEN_B), SECRET_B);
+  assert.ok(!fs.existsSync(path.join(home, "tokens.env")));
+});
+
+test("a drop file that is a link to a real token file is not followed", () => {
+  const { home, log } = freshHome();
+  const real = wr(home, "elsewhere", SECRET_A);
+  fs.mkdirSync(path.join(home, "state/incoming"), { recursive: true });
+  fs.symlinkSync(real, path.join(home, "state/incoming/CC_TOKEN_LINK"));
+  tokens.consumeIncoming({ home, getCrypt: getReal, log });
+  assert.ok(!fs.existsSync(path.join(home, "tokens.enc")));
+  assert.ok(fs.existsSync(real));
+});

@@ -231,6 +231,15 @@ class Names(unittest.TestCase):
         self.assertNotIn(FULL_TOKEN, text)
         self.assertEqual(stat.S_IMODE(os.stat(a.LOG).st_mode), 0o600)
 
+    def test_an_existing_world_readable_log_is_tightened_to_600(self):
+        os.makedirs(os.path.dirname(a.LOG), exist_ok=True)
+        with open(a.LOG, "w") as f:
+            f.write("old\n")
+        os.chmod(a.LOG, 0o644)
+        a.log("next write")
+        self.assertEqual(stat.S_IMODE(os.stat(a.LOG).st_mode), 0o600)
+        self.assertIn("old", open(a.LOG).read())
+
 
 if __name__ == "__main__":
     unittest.main()

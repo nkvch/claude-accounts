@@ -11,6 +11,9 @@ local H  -- per-test world
 local function newWorld()
     local w = { canvases = {}, tasks = {}, alerts = {}, prints = {}, timers = {}, hotkeys = {},
                 truth = "idle", binary = true, executed = 0, now = 100 }
+    local function screenOf(f) return { frame = function() return f end } end
+    w.screen = screenOf({ x = 0, y = 0, w = 1440, h = 900 })
+    w.screenOf = screenOf
     local Canvas = {}
     Canvas.__index = Canvas
     function Canvas:level() end
@@ -56,7 +59,10 @@ local function newWorld()
             end,
             windowLevels = { overlay = 1 }, windowBehaviors = { canJoinAllSpaces = 1 },
         },
-        screen = { mainScreen = function() return { frame = function() return { x = 0, y = 0, w = 1440, h = 900 } end } end },
+        screen = {
+            mainScreen = function() return w.screen end,
+            primaryScreen = function() return w.primary end,
+        },
         task = { new = function(path, cb, args)
             local t = setmetatable({ path = path, cb = cb, args = args }, Task)
             w.tasks[#w.tasks + 1] = t
@@ -702,6 +708,66 @@ test("a card does not run the detector while a poll's run is still going", funct
     claudeNudge("A", "a", "", "", "ka")
     eq(H.executed, 0, "no blocking detector run next to a hanging one")
     eq(#live(), 1, "the card shows")
+end)
+
+test("a card follows focus to another screen: x and y both come from the new one", function()
+    fresh()
+    claudeNudge("A", "a", "", "", "k1")
+    claudeNudge("B", "b", "", "", "k2")
+    H.screen = H.screenOf({ x = 1440, y = 100, w = 1000, h = 800 })
+    claudeNudge("C", "c", "", "", "k3")  -- any card re-lays the stack out on the screen in focus
+    local w, y = 380, 140
+    for _, c in ipairs(live()) do
+        local f = c:frame()
+        eq(f.x, 1440 + 1000 - w - 20, "x on the new screen")
+        eq(f.y, y, "y stacks on the new screen")
+        y = y + f.h + 10
+    end
+end)
+
+test("no screen at all: nothing errors, the caller is told the card was not shown, the stack stays put", function()
+    fresh()
+    claudeNudge("A", "a", "", "", "k1")
+    local before = live()[1]:frame()
+    H.screen, H.primary = nil, nil
+    eq(claudeNudge("B", "b", "", "", "k2"), false)
+    eq(#live(), 1)
+    claudeNudgeDismissKey("k1")  -- relayout with no screen must not error either
+    eq(#live(), 0)
+    H.screen = H.screenOf({ x = 0, y = 0, w = 1440, h = 900 })
+    eq(claudeNudge("C", "c", "", "", "k3"), true)
+    eq(live()[1]:frame().x, before.x)
+end)
+
+test("the card goes first when its click action blows up", function()
+    fresh()
+    claudeNudge("A", "a", "", { "/bin/true" }, "k1")
+    local card = live()[1]
+    hs.application.frontmostApplication = function() error("boom") end
+    card:click("body")
+    eq(#live(), 0, "card must be gone")
+    eq(#H.alerts, 1, "the failure is shown")
+end)
+
+test("a program that cannot be started does not leave the card or raise", function()
+    fresh()
+    claudeNudge("A", "a", "local_a", "", "k1")
+    claudeNudge("B", "b", "", { "/nonexistent" }, "k2")
+    hs.task.new = function() return nil end
+    for _, c in ipairs(live()) do c:click("body") end
+    eq(#live(), 0)
+    eq(#H.alerts, 2, "each failed start is shown")
+end)
+
+test("a notify directory that climbs out with .. is refused and its files are untouched", function()
+    fresh()
+    local base = io.popen("mktemp -d"):read("l")
+    os.execute("mkdir '" .. base .. "/ub-notify.a' '" .. base .. "/victim'")
+    local f = assert(io.open(base .. "/victim/key", "wb")); f:write("k1"); f:close()
+    eq(claudeNudgeDismissFromDir(base .. "/ub-notify.a/../victim"), false)
+    eq(claudeNudgeFromDir(base .. "/ub-notify.a/.."), false)
+    assert(io.open(base .. "/victim/key"), "victim file must survive")
+    os.execute("rm -rf '" .. base .. "'")
 end)
 
 test("state of no key is unknown", function()

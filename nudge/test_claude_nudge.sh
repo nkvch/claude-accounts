@@ -84,4 +84,15 @@ LUA
 dd "-- then --key title"  "--key" "body"
 dd "-- then --key= body"  "Title" "--key=x"
 
+# Without Hammerspoon the command says so and fails; it does not die with a bare "command not found".
+# A copy of the script looks for the app under a name that is not there, and PATH has no hs.
+mkdir "$TMP/nohs" "$TMP/nohs/tools"
+for t in sed awk ls head; do ln -s "/usr/bin/$t" "$TMP/nohs/tools/$t"; done
+sed 's#Applications/Hammerspoon.app#Applications/NoSuch.app#g' "$HERE/claude-nudge" > "$TMP/nohs/claude-nudge"
+set +e
+NOHS_OUT=$(PATH="$TMP/nohs/tools" HOME="$TMP/nohs" /bin/bash "$TMP/nohs/claude-nudge" T B 2>&1)
+NOHS_RC=$?
+set -e
+if [ "$NOHS_RC" != 0 ] && [ "$NOHS_RC" != 127 ] && [ -n "$NOHS_OUT" ]; then echo "ok   no hs: clear failure"; else echo "FAIL no hs: clear failure (rc=$NOHS_RC)"; fails=$((fails + 1)); fi
+
 [ "$fails" = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

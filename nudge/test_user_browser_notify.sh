@@ -26,6 +26,7 @@ for n in key title body argv session return; do
 done
 rmdir "$dir"
 [ -z "${FAKE_HS_FAIL:-}" ] || exit 1
+echo "${FAKE_HS_ANSWER:-true}"  # what the real hs prints for the function's return value
 FAKE
 chmod +x "$TMP/bin/hs"
 
@@ -109,6 +110,15 @@ export FAKE_HS_FAIL=1
 run show k1 T B /bin/true
 { [ "$RC" != 0 ] && [ -z "$(ls -A "$TMP/tmpdir")" ]; } && ok "hs failure: nonzero, no dir left" || fail "hs failure" "rc=$RC"
 unset FAKE_HS_FAIL
+
+# Hammerspoon ran but refused the request (the function returned false): the caller must hear it.
+export FAKE_HS_ANSWER=false
+run show k1 T B /bin/true
+{ [ "$RC" != 0 ] && [ -n "$OUT" ] && [ -z "$(ls -A "$TMP/tmpdir")" ]; } && ok "show refused by hs: nonzero with a message" || fail "show refused by hs" "rc=$RC out=$OUT"
+run dismiss k1
+{ [ "$RC" != 0 ] && [ -n "$OUT" ]; } && ok "dismiss refused by hs: nonzero with a message" || fail "dismiss refused by hs" "rc=$RC out=$OUT"
+case "$OUT" in *"$TOKEN"*) fail "refusal message leaks nothing" ;; esac
+unset FAKE_HS_ANSWER
 
 run bogus; [ "$RC" = 2 ] && ok "unknown command refused" || fail "unknown command refused"
 run show k T B; [ "$RC" = 2 ] && ok "show without click command refused" || fail "show without click command refused"

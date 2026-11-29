@@ -27,6 +27,7 @@ local function openChat(session)
         claudeNudgeTasks[task] = nil
         if code ~= 0 then hs.alert.show("Не открылось: " .. (stderr or ""):sub(1, 160), 6) end
     end, { "-a", CLAUDE_APP, "claude://claude.ai/epitaxy/" .. session })
+    if not task then return hs.alert.show("Не открылось: нет /usr/bin/open", 6) end
     claudeNudgeTasks[task] = true
     task:start()
 end
@@ -55,6 +56,7 @@ local function runAction(action, key)
             hs.alert.show("Не открылось: " .. (stderr or ""):sub(1, 160), 6)
         end
     end, args)
+    if not task then return hs.alert.show("Не открылось: нет программы " .. tostring(program), 6) end
     claudeNudgeTasks[task] = true
     task:start()
 end
@@ -70,11 +72,20 @@ end
 
 local showItems, removeFromSummary  -- below: the summary card and what feeds it
 
+-- The screen cards go to: the one with focus, else the primary; nil when there is none
+-- (lid closed, display asleep).
+local function screenFrame()
+    local screen = hs.screen.mainScreen() or hs.screen.primaryScreen()
+    return screen and screen:frame()
+end
+
 local function relayout()
-    local top = hs.screen.mainScreen():frame().y + 40
+    local screen = screenFrame()
+    if not screen then return end
+    local top = screen.y + 40
     for _, n in ipairs(claudeNudges) do
         local f = n.canvas:frame()
-        n.canvas:frame({ x = f.x, y = top, w = f.w, h = f.h })
+        n.canvas:frame({ x = screen.x + screen.w - f.w - 20, y = top, w = f.w, h = f.h })
         top = top + f.h + 10
     end
 end
@@ -114,7 +125,11 @@ function claudeNudgeDismissKey(key, returnFocus)
 end
 
 local function drawCard(title, body, session, action, key)
-    local screen = hs.screen.mainScreen():frame()
+    local screen = screenFrame()
+    if not screen then
+        print("claude-nudge: no screen, card not shown: " .. tostring(title))
+        return false
+    end
     local w = 380
     local pad = 16
     local titleH = 24
@@ -156,8 +171,11 @@ local function drawCard(title, body, session, action, key)
     c:clickActivating(false)
     c:mouseCallback(function(canvas, event, id)
         if event == "mouseUp" then
-            if id ~= "close" then activate(action, session, key) end
-            claudeNudgeDismiss(canvas)
+            claudeNudgeDismiss(canvas)  -- first: a failing action must not leave the card
+            if id ~= "close" then
+                local ok, err = pcall(activate, action, session, key)
+                if not ok then hs.alert.show("Не открылось: " .. tostring(err):sub(1, 160), 6) end
+            end
         end
     end)
     c:canvasMouseEvents(true, true)
@@ -180,7 +198,11 @@ local function summaryEntry()
 end
 
 local function drawSummary(items)
-    local screen = hs.screen.mainScreen():frame()
+    local screen = screenFrame()
+    if not screen then
+        print("claude-nudge: no screen, summary not shown")
+        return false
+    end
     local w = 380
     local pad = 16
     local titleH = 24
@@ -241,7 +263,8 @@ local function drawSummary(items)
             end
         end
         claudeNudgeDismiss(canvas)
-        activate(row.item.action, row.item.session, row.item.key)
+        local ok, err = pcall(activate, row.item.action, row.item.session, row.item.key)
+        if not ok then hs.alert.show("Не открылось: " .. tostring(err):sub(1, 160), 6) end
         showItems(entry.summary)
     end)
     c:canvasMouseEvents(true, true)
@@ -401,7 +424,8 @@ end
 -- received (all untrusted) as raw bytes into files of a private temp dir and passes
 -- only that dir's path, so no received text is ever part of Lua code.
 local function readNudgeDir(dir)
-    if type(dir) ~= "string" or not dir:match("^[%w/._-]+$") or not dir:find("/ub%-notify%.") then return nil end
+    if type(dir) ~= "string" or not dir:match("^[%w/._-]+$") or not dir:find("/ub%-notify%.")
+        or dir:find("/%.%./") or dir:find("/%.%.$") then return nil end
     local files = {}
     for _, name in ipairs({ "key", "title", "body", "argv", "session", "return" }) do
         local f = io.open(dir .. "/" .. name, "rb")

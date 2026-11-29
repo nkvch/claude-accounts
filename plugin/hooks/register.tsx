@@ -449,12 +449,14 @@ export const register: Register = on => {
     }
 
     // One subscription as a card: its name, plan and note, "this chat" or a Use button, and its limits.
-    // The card of the picked subscription has a bright border, the others a faint one.
+    // The subscription this chat runs on has an orange border; the one picked for it next, while the
+    // chat has not moved yet, a blue one; the others a faint one.
     const card = (name: string, body: unknown) => {
       const mine = name === shown
+      const color = name === acct ? 'claude' : mine ? 'suggestion' : undefined
       return (
         <Box key={`card-${name}`} flexDirection="column" gap="sm" paddingX={1} borderStyle="round"
-          borderColor={mine ? 'claude' : undefined} borderDimColor={!mine}>
+          borderColor={color} borderDimColor={!color}>
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap="sm">
             <Text weight="semibold">
               {nameOf(name)}

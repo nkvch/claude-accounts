@@ -111,7 +111,10 @@ function envValue(key) {
   const file = envFile();
   if (file) return dotenvValue(file, key);
   const r = readObject(path.join(HOME, "tokens.enc"));
-  if (r.missing) { tokenProblem(`tokens.enc is missing (${key} wanted; an old tokens.env moves there when the rebuilt app starts)`); return undefined; }
+  // An app built before tokens.enc existed is still running (no decryption in it, nothing migrated):
+  // tokens.env is where the tokens are until the rebuilt app moves them, so chats keep their subscription.
+  if (r.missing && typeof globalThis.__ccDecrypt !== "function") return dotenvValue(path.join(HOME, "tokens.env"), key);
+  if (r.missing) return undefined;
   if (r.broken) { tokenProblem(`tokens.enc is unreadable (${r.broken})`); return undefined; }
   const cipher = r.value[key];
   if (typeof cipher !== "string") return undefined;

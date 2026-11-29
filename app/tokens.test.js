@@ -209,6 +209,16 @@ test("with no decryption function at all, a stored token is not read and the ses
   assert.ok(readLog().length > 0, "the problem is logged");
 });
 
+test("an app built before tokens.enc (no decryption, nothing migrated) still gives a chat its subscription from tokens.env", () => {
+  setup({ default: {}, w: { tokenKey: "CC_TOKEN_W" } });
+  fs.mkdirSync(path.join(HOME, "state"), { recursive: true });
+  wr(HOME, "tokens.env", `CC_TOKEN_W=${SECRET_A}\n`);
+  delete globalThis.__ccDecrypt;
+  const env = envFor("w");
+  assert.strictEqual(env.CC_ACCOUNT, "w");
+  assert.strictEqual(env.CLAUDE_CODE_OAUTH_TOKEN, SECRET_A);
+});
+
 test("a plain tokens.env is never read when there is no envFile", () => {
   setup({ default: {}, w: { tokenKey: "CC_TOKEN_W" } });
   fs.mkdirSync(path.join(HOME, "state"), { recursive: true });

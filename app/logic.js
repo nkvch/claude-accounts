@@ -111,7 +111,7 @@ function envValue(key) {
   const file = envFile();
   if (file) return dotenvValue(file, key);
   const r = readObject(path.join(HOME, "tokens.enc"));
-  if (r.missing) return undefined;
+  if (r.missing) { tokenProblem(`tokens.enc is missing (${key} wanted; an old tokens.env moves there when the rebuilt app starts)`); return undefined; }
   if (r.broken) { tokenProblem(`tokens.enc is unreadable (${r.broken})`); return undefined; }
   const cipher = r.value[key];
   if (typeof cipher !== "string") return undefined;

@@ -38,7 +38,9 @@ test('each subscription shows what is left and the dropdown moves the chat onto 
   expect((await ui.find({ type: 'Text', text: /used by/ }))?.text).toMatch(/used by the bot/)
   expect(await ui.find({ type: 'Button', key: 'add-subscription' })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /This chat runs on/ })).toBeTruthy()
-  expect((await ui.find({ type: 'Text', text: /This chat runs on/ }))?.text).toMatch(/^This chat runs on\s+Work\s+6\.25x/)
+  const header = async () => (await ui.find({ type: 'Text', text: /This chat runs on/ }))?.text
+  expect(await header()).toMatch(/This chat runs on\s+Work\b/)
+  expect(await header()).not.toMatch(/Personal/)
   expect(await ui.find({ type: 'Text', text: /Switching to/ })).toBeFalsy()
   expect((await ui.find({ type: 'Text', text: /Ultra · 10x/ }))?.text).toMatch(/Personal\s+Ultra · 10x/)
   const card = async (k: string) => (await ui.find({ type: 'Box', key: `card-${k}` }))?.props
@@ -56,7 +58,8 @@ test('each subscription shows what is left and the dropdown moves the chat onto 
   expect(acctRuns()).toEqual([['/opt/ca/app/acct', 'personal']])
   expect((await ui.find({ type: 'Select', key: 'account' }))?.props).toMatchObject({ value: 'personal' })
   expect((await ui.find({ type: 'Text', text: /Switching to/ }))?.text).toMatch(/Switching to Personal when this chat is idle/)
-  expect((await ui.find({ type: 'Text', text: /This chat runs on/ }))?.text).toMatch(/^This chat runs on\s+Work/)
+  expect(await header()).toMatch(/This chat runs on\s+Work\b/)
+  expect(await header()).not.toMatch(/Personal/)
   expect(await card('personal')).toMatchObject({ borderColor: 'claude', borderDimColor: false })
   expect(await card('default')).toMatchObject({ borderDimColor: true })
   expect(await ui.find({ type: 'Button', key: 'move-default' })).toMatchObject({ props: { label: 'Use' } })

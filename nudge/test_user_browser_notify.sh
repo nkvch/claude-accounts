@@ -6,7 +6,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-mkdir "$TMP/bin" "$TMP/tmpdir" "$TMP/got"
+mkdir "$TMP/bin" "$TMP/tmpdir" "$TMP/got" "$TMP/cwd"
 
 # Fake hs: pulls FN("DIR") out of -c, refuses a DIR Lua would refuse, moves the files to got/.
 cat > "$TMP/bin/hs" <<'FAKE'
@@ -37,7 +37,7 @@ run() {  # run ARGS... ; sets OUT (stdout+stderr), RC, ELAPSED
   rm -rf "$TMP/got"; mkdir "$TMP/got"
   local t0=$SECONDS
   set +e
-  OUT=$(PATH="$TMP/bin:$PATH" GOT="$TMP/got" TMPDIR="$TMP/tmpdir" "$HERE/user-browser-notify" "$@" 2>&1)
+  OUT=$(cd "$TMP/cwd" && PATH="$TMP/bin:$PATH" GOT="$TMP/got" TMPDIR="$TMP/tmpdir" "$HERE/user-browser-notify" "$@" 2>&1)
   RC=$?
   set -e
   ELAPSED=$((SECONDS - t0))
@@ -86,7 +86,7 @@ show "lua injection"   k6 '"); os.execute("x"); ("' '\"); os.execute("x"); --'
 show "cyrillic"        k7 "Тест" "Залогинься в mBank"
 show "empty body"      k8 "T" ""
 show "odd key"         'approval:req-1/tab 3' "T" "B"
-[ ! -e pwned ] && [ ! -e x ] && ok "nothing executed" || fail "nothing executed"
+[ -z "$(ls -A "$TMP/cwd")" ] && ok "nothing executed" || fail "nothing executed" "$(ls -A "$TMP/cwd")"
 
 dismiss() {  # dismiss NAME EXPECTED_RETURN ARGS...
   local name=$1 want=$2; shift 2

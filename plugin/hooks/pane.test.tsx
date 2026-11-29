@@ -155,6 +155,11 @@ type World = {
   // the content of state/limits.json: an object, a string (verbatim, e.g. broken JSON) or undefined (no file)
   limits?: unknown
   demo?: unknown
+  // the content of state/overrides.json (session id -> account name), as `acct` writes it
+  overrides?: unknown
+  // mount the pane with no session.start, as after a plugin reload
+  noStart?: boolean
+  surface?: 'desktop' | 'terminal'
   acct?: (argv: string[]) => Run | Promise<Run>
 }
 const OK = (stdout: string): Run => ({ exitCode: 0, stdout, stderr: '' })
@@ -169,7 +174,8 @@ async function boot($: Parameters<Parameters<typeof test>[1]>[0], on: Parameters
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('env.get', (_, e) => ({ value: { ...ENV, ...w.env }[e.name] }))
   const read = (path: string) => {
-    if (path.endsWith('demo.json')) return w.demo === undefined ? undefined : JSON.stringify(w.demo)
+    if (path.endsWith('demo.json')) return typeof w.demo === 'string' || w.demo === undefined ? w.demo : JSON.stringify(w.demo)
+    if (path.endsWith('state/overrides.json')) return w.overrides === undefined ? undefined : JSON.stringify(w.overrides)
     if (path.endsWith('accounts.json')) return JSON.stringify(w.accounts ?? ACCOUNTS)
     if (path.endsWith('state/limits.json') && 'limits' in w) return typeof w.limits === 'string' || w.limits === undefined ? w.limits : JSON.stringify(w.limits)
     if (path.endsWith('state/limits.json')) return JSON.stringify(PROBES)
@@ -184,9 +190,10 @@ async function boot($: Parameters<Parameters<typeof test>[1]>[0], on: Parameters
     return { value: w.acct ? await w.acct(e.argv) : OK('this session -> x') }
   })
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  if (!w.noStart) await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await clock.settle()
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await $.ui.mount({ ...PANE, surface: w.surface ?? 'desktop' })
+  await clock.settle()
   return { ui, runs, toasts, clock, logs }
 }
 
@@ -646,3 +653,207 @@ for (const [what, panes, reopens] of [
     expect(opens).toEqual(reopens ? ['subscriptions'] : [])
   })
 }
+
+// ---- what the pane shows follows the chat's real state ----
+
+const SID = { CLAUDE_CODE_HOST_SESSION_ID: 'sid1' }
+const select = async (ui: Awaited<ReturnType<typeof boot>>['ui']) => (await ui.find({ type: 'Select', key: 'account' }))?.props
+const acctArgs = (runs: string[][]) => runs.filter(a => a[0] === '/opt/ca/app/acct' && a[1] !== 'auto' || a[1] === 'auto' && a[2])
+
+test('/acct passes each word as its own argument, quoted words stay together', async ($, on) => {
+  const { ui, runs } = await boot($, on, { acct: () => OK('off\n') })
+  const before = runs.length
+  await $.command.run({ command: 'acct', args: 'auto off' })
+  await $.command.run({ command: 'acct', args: '  scale   independent ' })
+  await $.command.run({ command: 'acct', args: '"two words"' })
+  await $.command.run({ command: 'acct', args: '' })
+  expect(runs.slice(before)).toEqual([
+    ['/opt/ca/app/acct', 'auto', 'off'],
+    ['/opt/ca/app/acct', 'scale', 'independent'],
+    ['/opt/ca/app/acct', 'two words'],
+    ['/opt/ca/app/acct'],
+  ])
+  await ui.unmount()
+})
+
+test('/acct that fails to run answers instead of throwing', async ($, on) => {
+  let boom = false
+  const { ui } = await boot($, on, { acct: () => { if (boom) throw new Error('timed out'); return OK('on\n') } })
+  boom = true
+  const answer = await $.command.run({ command: 'acct', args: 'personal' })
+  expect(JSON.stringify(answer).length).toBeGreaterThan(2)
+  expect(await select(ui)).toMatchObject({ value: 'default' })
+  await ui.unmount()
+})
+
+test('after `/acct <name>` the pane and the dropdown show the subscription the chat is moving to', async ($, on) => {
+  const { ui } = await boot($, on, { acct: argv => OK(argv[1] === 'personal' ? 'this session -> personal (Personal); it restarts' : 'on\n') })
+  expect(await select(ui)).toMatchObject({ value: 'default' })
+  await $.command.run({ command: 'acct', args: 'personal' })
+  expect(await select(ui)).toMatchObject({ value: 'personal' })
+  expect(await ui.find({ type: 'Text', text: /Switching to/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('`/acct <name>` that fails leaves the pick where it was', async ($, on) => {
+  const { ui } = await boot($, on, { acct: () => ({ exitCode: 1, stdout: '', stderr: 'unknown account nope' }) })
+  await $.command.run({ command: 'acct', args: 'nope' })
+  expect(await select(ui)).toMatchObject({ value: 'default' })
+  await ui.unmount()
+})
+
+test('a move made from outside (acct run in a terminal) shows up on the next tick, for this chat only', async ($, on) => {
+  const w: World = { env: SID }
+  const { ui, clock } = await boot($, on, w)
+  expect(await select(ui)).toMatchObject({ value: 'default' })
+  w.overrides = { other: 'side' }
+  await clock.advance(WATCH_EVERY_MS)
+  expect(await select(ui)).toMatchObject({ value: 'default' })
+  w.overrides = { other: 'side', sid1: 'personal' }
+  await clock.advance(WATCH_EVERY_MS)
+  expect(await select(ui)).toMatchObject({ value: 'personal' })
+  expect(await ui.find({ type: 'Button', key: 'move-default' })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('a pick made in the dropdown is not undone by the tick while overrides.json still has the old entry', async ($, on) => {
+  const w: World = { env: SID, overrides: { sid1: 'default' }, acct: () => OK('this session -> personal (Personal)') }
+  const { ui, clock } = await boot($, on, w)
+  await ui.select({ key: 'account', value: 'personal' })
+  await clock.advance(WATCH_EVERY_MS)
+  expect(await select(ui)).toMatchObject({ value: 'personal' })
+  await ui.unmount()
+})
+
+// ---- numbers that are not live ----
+
+test('a failed check that kept the last good numbers shows them with the error, not as live', async ($, on) => {
+  const limits = { default: WORK, side: { ...SIDE, error: 'AbortError', at: now, okAt: now - 3 * 36e5 }, personal: { error: 'org_disabled', at: now } }
+  const { ui } = await boot($, on, { limits })
+  expect(await hasText(ui, left(SIDE.five))).toBe(true)
+  expect(await hasText(ui, left(SIDE.seven))).toBe(true)
+  expect(await ui.find({ key: 'error-side' })).toBeTruthy()
+  expect(await ui.find({ key: 'stale-side' })).toBeFalsy()
+  expect(await ui.find({ key: 'error-personal' })).toBeTruthy()
+  expect(await ui.find({ type: 'Box', key: 'track-personal-7' })).toBeFalsy()
+  expect(await ui.find({ key: 'error-default' })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('a failed check with numbers but no okAt still marks them as not live', async ($, on) => {
+  const { ui } = await boot($, on, { limits: { default: WORK, side: { ...SIDE, error: 'TypeError' } } })
+  expect(await hasText(ui, left(SIDE.seven))).toBe(true)
+  expect(await ui.find({ key: 'error-side' })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('a window whose reset has passed does not show its old percent; the other window and the rest stay', async ($, on) => {
+  const side = { ...SIDE, five: 17, seven: 33, fiveReset: now + 2 * 36e5, sevenReset: now - 60_000 }
+  const { ui } = await boot($, on, { limits: { default: WORK, side } })
+  expect(await hasText(ui, left(33))).toBe(false)
+  expect(await hasText(ui, left(17))).toBe(true)
+  expect(await hasText(ui, left(WORK.seven))).toBe(true)
+  await ui.unmount()
+})
+
+// These two let real time pass: the render reads the real clock, so the numbers are set to turn old (or reset) a moment after the pane is drawn.
+test('numbers that grow old while the pane stays open are marked as not live without the file changing', async ($, on) => {
+  const t = Date.now()
+  const turnsOld = t - LIMITS_FRESH_MS + 400
+  const { ui, clock } = await boot($, on, { limits: { default: { ...WORK, at: t }, side: { ...SIDE, at: turnsOld } } })
+  expect(await ui.find({ key: 'stale-side' })).toBeFalsy()
+  await new Promise(r => setTimeout(r, 700))
+  await clock.advance(WATCH_EVERY_MS)
+  expect(await ui.find({ key: 'stale-side' })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('a window that resets while the pane stays open stops showing its old percent', async ($, on) => {
+  const side = { ...SIDE, seven: 33, sevenReset: Date.now() + 400, at: Date.now() }
+  const { ui, clock } = await boot($, on, { limits: { default: WORK, side } })
+  expect(await hasText(ui, left(33))).toBe(true)
+  await new Promise(r => setTimeout(r, 700))
+  await clock.advance(WATCH_EVERY_MS)
+  expect(await hasText(ui, left(33))).toBe(false)
+  await ui.unmount()
+})
+
+// ---- failures are surfaced, not swallowed ----
+
+test('a demo.json that is not valid JSON is reported in the log and the real numbers are shown', async ($, on) => {
+  const { ui, logs } = await boot($, on, { limits: FILE, demo: '{"account": ' })
+  expect(logs.some(l => l.includes('demo.json'))).toBe(true)
+  expect(await hasText(ui, left(SIDE.seven))).toBe(true)
+  await ui.unmount()
+})
+
+test('adding a subscription twice in a row (double click) starts it once; a failed start toasts and can be retried', async ($, on) => {
+  let release: (r: Run) => void = () => {}
+  let failing = false
+  const { ui, runs, toasts } = await boot($, on, {
+    acct: argv => {
+      if (argv[0] !== '/bin/sh') return OK('on\n')
+      if (failing) return { exitCode: 3, stdout: '', stderr: 'no such file: add_subscription.py' }
+      return new Promise<Run>(r => { release = r })
+    },
+  })
+  const adds = () => runs.filter(a => a[0] === '/bin/sh')
+  const first = ui.press({ key: 'add-subscription' })
+  const second = ui.press({ key: 'add-subscription' })
+  await new Promise(r => setTimeout(r, 20))
+  release(OK(''))
+  await Promise.all([first, second])
+  expect(adds()).toHaveLength(1)
+  expect(toasts).toHaveLength(1)
+  failing = true
+  await ui.press({ key: 'add-subscription' })
+  expect(adds()).toHaveLength(2)
+  expect(toasts.at(-1)).toMatch(/add_subscription\.py/)
+  await ui.unmount()
+})
+
+test('the script path reaches the shell as an argument, so a quote in it cannot break the command', async ($, on) => {
+  const { ui, runs } = await boot($, on, { env: { CLAUDE_ACCOUNTS_APP: "/opt/it's/app" } })
+  await ui.press({ key: 'add-subscription' })
+  const run = runs.find(a => a[0] === '/bin/sh')
+  expect(run?.at(-1)).toBe("/opt/it's/app/add_subscription.py")
+  expect(run?.[2]).not.toContain("it's")
+  await ui.unmount()
+})
+
+test('the prompt still goes through, with no unhandled rejection, when the pane cannot be opened', async ($, on) => {
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => { throw new Error('held by another plugin') })
+  on('ui.panes', () => ({ value: [{ id: 'subscriptions', title: 'Subscriptions', isShown: false, isFocused: false, isPlaced: false }] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('env.get', (_, e) => ({ value: ENV[e.name] }))
+  on('fs.read', () => ({ value: undefined }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: 'off', stderr: '' } }))
+  const seen: string[] = []
+  on('prompt.submit', (_, e) => { seen.push(e.text); return { text: e.text } })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await new Promise(r => setTimeout(r, 50))
+  await $.prompt.submit({ text: 'hello' })
+  await new Promise(r => setTimeout(r, 50))
+  expect(seen).toEqual(['hello'])
+})
+
+// ---- after a plugin reload, and on a terminal ----
+
+test('a pane that is drawn with no session.start (plugin reloaded) still loads and shows the numbers', async ($, on) => {
+  const { ui } = await boot($, on, { noStart: true, limits: FILE })
+  expect(await hasText(ui, left(SIDE.seven))).toBe(true)
+  expect(await ui.find({ type: 'Text', text: /does not run in Claude Accounts/ })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('on a terminal, where a cell is one character, every label, percent and reset time gets a column at least as wide as its text', async ($, on) => {
+  const { ui } = await boot($, on, { surface: 'terminal', limits: { default: SEVEN(7) } })
+  const width = async (key: string) => (await ui.find({ type: 'Box', key }))?.props.width as number
+  const reset = (await ui.find({ type: 'Text', text: /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d:\d\d$/ }))?.text ?? ''
+  expect(reset.length).toBeGreaterThan(0)
+  expect(await width('label-mine-7')).toBeGreaterThanOrEqual('Week'.length)
+  expect(await width('pct-mine-7')).toBeGreaterThanOrEqual('93%'.length)
+  expect(await width('reset-mine-7')).toBeGreaterThanOrEqual(reset.length)
+  await ui.unmount()
+})

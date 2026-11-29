@@ -8,6 +8,8 @@ export type Probe = {
   unknown?: boolean
   status?: string
   at?: number
+  // With `error`: when the numbers above were last good (a failed check keeps them).
+  okAt?: number
 }
 
 declare module 'claude-code' {

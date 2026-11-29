@@ -8,12 +8,14 @@ import type { Probe } from '../types'
 // unset = the desktop login).
 const PANE = 'subscriptions'
 const TITLE = 'Subscriptions'
-const where = { app: '', home: '' }
+const where = { app: '', home: '', sid: '' }
 const ACCT = () => `${where.app}/acct`
 const ACCOUNTS = () => `${where.home}/accounts.json`
 const ADD_PY = () => `${where.app}/add_subscription.py`
 // The one shared source of the numbers: the app's main process probes every subscription and writes this file.
 const LIMITS = () => `${where.home}/state/limits.json`
+// acct writes this chat's choice here (session id -> account name) before the app restarts the chat on it.
+const OVERRIDES = () => `${where.home}/state/overrides.json`
 export const WATCH_EVERY_MS = 20 * 1000
 // Numbers older than this are shown as not live. Same value as LIMITS_FRESH_MS in app/logic.js, which the plugin cannot import.
 export const LIMITS_FRESH_MS = 30 * 60 * 1000
@@ -22,6 +24,8 @@ const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const TRACK = '#8080802e'
 // The even-pace mark: blue, so it stands out against a green, amber or red fill.
 const MARK = '#2f6fed'
+// The fill of numbers that are not live: grey, so they do not read as a pace.
+const STALE_FILL = '#80808099'
 // The narrowest a bar is drawn, in percent of the pane, so a tiny plan stays visible and readable.
 const MIN_BAR = 4
 const WINDOW_MS = { five: 5 * 3600 * 1000, seven: 7 * 86400 * 1000 }
@@ -51,6 +55,15 @@ const plans = atom({ plugin: 'subscriptions', key: 'plans' } as const, {})
 const barScale = atom({ plugin: 'subscriptions', key: 'barScale' } as const, 'adaptive')
 const autoPlace = atom({ plugin: 'subscriptions', key: 'autoPlace' } as const, '')
 
+// "5 min ago", "3 h ago", "2 d ago"
+const ago = (ms: number) => {
+  const min = Math.max(0, Math.round(ms / 60000))
+  return min < 60 ? `${min} min ago` : min < 1440 ? `${Math.round(min / 60)} h ago` : `${Math.round(min / 1440)} d ago`
+}
+// Words of a command line, split the way a shell does for simple words: spaces separate, quotes group.
+export const splitArgs = (line: string) =>
+  [...line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(m => m[1] ?? m[2] ?? m[3])
+
 const hm = (d: Date) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 // 16:00 · Wed 03:00
 const when = (ms: number) => {
@@ -69,8 +82,35 @@ async function watchAccounts($: EngineInterface) {
       void readAuto($)
     }
     seenAccounts = text
-  } catch {}
+  } catch (err) {
+    $.ui.log(`subscriptions: accounts.json not read: ${String(err)}`, { to: 'debug' })
+  }
   await readLimits($)
+  await readPick($)
+  // Marks that depend on the age of the numbers are worked out while drawing, so draw again on every tick.
+  try {
+    $.ui.invalidate('ui.render')
+  } catch (err) {
+    $.ui.log(`subscriptions: redraw not asked for: ${String(err)}`, { to: 'debug' })
+  }
+}
+
+// What this chat is set to run on, as `acct` wrote it to overrides.json, so a move made from the terminal
+// or by /acct shows in the pane. Read only when the file's text changed: the pane's own pick stands until then.
+let seenOverrides = ''
+async function readPick($: EngineInterface) {
+  try {
+    if (!where.sid) return
+    const text = await $.fs.read(OVERRIDES())
+    if (text === seenOverrides) return
+    const parsed: unknown = JSON.parse(text)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object')
+    seenOverrides = text
+    const name = (parsed as Record<string, unknown>)[where.sid]
+    if (typeof name === 'string' && name) await update($, picked, () => name)
+  } catch (err) {
+    $.ui.log(`subscriptions: overrides.json not read: ${String(err)}`, { to: 'debug' })
+  }
 }
 
 // Screenshot mode: HOME/demo.json replaces every number and name with made-up ones (see
@@ -84,7 +124,19 @@ type Demo = {
 let demo = false
 
 async function readDemo($: EngineInterface): Promise<Demo | null> {
-  try { return JSON.parse(await $.fs.read(`${where.home}/demo.json`)) as Demo } catch { return null }
+  let text: string
+  try {
+    text = await $.fs.read(`${where.home}/demo.json`)
+  } catch (err) {
+    $.ui.log(`subscriptions: no demo.json: ${String(err)}`, { to: 'debug' })
+    return null
+  }
+  try {
+    return JSON.parse(text) as Demo
+  } catch (err) {
+    $.ui.log(`subscriptions: demo.json is not valid JSON, showing the real numbers: ${String(err)}`, { to: 'debug' })
+    return null
+  }
 }
 
 // Every `acct auto` call (read or press) takes a number; an answer is taken only from the latest one, so a slow
@@ -186,20 +238,48 @@ async function load($: EngineInterface) {
   await readLimits($)
 }
 
+async function readEnv($: EngineInterface) {
+  where.app = (await $.env.get('CLAUDE_ACCOUNTS_APP')) ?? ''
+  where.home = (await $.env.get('CLAUDE_ACCOUNTS_HOME')) ?? ''
+  where.sid = (await $.env.get('CLAUDE_CODE_HOST_SESSION_ID')) ?? ''
+}
+
+// Set when the 20 s tick runs. After a plugin reload there is no session.start, so the pane starts it itself.
+let armed = false
+const arm = ($: EngineInterface) => {
+  armed = true
+  $.clock.every(WATCH_EVERY_MS, () => void watchAccounts($))
+}
+
+const openPane = ($: EngineInterface) =>
+  $.ui.open({ id: PANE, title: TITLE }).catch((err: unknown) => {
+    $.ui.log(`subscriptions: pane not opened: ${String(err)}`, { to: 'debug' })
+  })
+
+// Reads this chat's subscription and the shared files and starts the tick; `fresh` is a new chat, not a reloaded plugin.
+async function begin($: EngineInterface, fresh: boolean) {
+  await readEnv($)
+  const acct = (await $.env.get('CC_ACCOUNT')) ?? 'default'
+  await update($, account, () => acct)
+  if (fresh) await update($, picked, () => acct)
+  if (fresh) void openPane($)
+  void load($)
+  void readAuto($)
+  void readPick($)
+}
+
+// A add-subscription run in flight: a second press waits for it.
+let adding = false
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     await $.command.register({ name: 'limits', description: 'Show the subscriptions pane' })
     await $.command.register({ name: 'acct', description: 'Show or switch this chat\'s subscription by its name in accounts.json (no model call)' })
-    where.app = (await $.env.get('CLAUDE_ACCOUNTS_APP')) ?? ''
-    where.home = (await $.env.get('CLAUDE_ACCOUNTS_HOME')) ?? ''
-    const acct = (await $.env.get('CC_ACCOUNT')) ?? 'default'
-    await update($, account, () => acct)
-    await update($, picked, () => acct)
-    void $.ui.open({ id: PANE, title: TITLE })
-    void load($)
-    void readAuto($)
-    $.clock.every(WATCH_EVERY_MS, () => void watchAccounts($))
+    seenOverrides = ''
+    armed = true
+    await begin($, true)
+    arm($)
     return started
   })
 
@@ -207,10 +287,15 @@ export const register: Register = on => {
   // opened by hand) keeps the pane open but undrawn, and the desktop shows its own launcher instead.
   // An open made while the person sends a prompt counts as theirs and is drawn at any width.
   // A pane the person closed is no longer listed, so it stays closed.
+  // The prompt goes on whatever happens here.
   on('prompt.submit', async ($, e, next) => {
     if (!e.isMeta) {
-      const waiting = (await $.ui.panes()).some(p => p.id === PANE && !p.isPlaced)
-      if (waiting) void $.ui.open({ id: PANE, title: TITLE })
+      try {
+        const waiting = (await $.ui.panes()).some(p => p.id === PANE && !p.isPlaced)
+        if (waiting) void openPane($)
+      } catch (err) {
+        $.ui.log(`subscriptions: panes not listed: ${String(err)}`, { to: 'debug' })
+      }
     }
     return next(e)
   })
@@ -223,17 +308,28 @@ export const register: Register = on => {
 
   // Runs locally, without the model, so it works when the current subscription is out of limit.
   on('command.run', { command: 'acct' }, async ($, e) => {
-    const args = e.args.trim() ? [e.args.trim()] : []
-    const { stdout, stderr } = await $.process.run([ACCT(), ...args], { timeoutMs: 15000 })
-    return { text: (stdout || stderr).trim() }
+    try {
+      const { exitCode, stdout, stderr } = await $.process.run([ACCT(), ...splitArgs(e.args)], { timeoutMs: 15000 })
+      // "this session -> <name> (<label>); ...": the chat now waits to restart on <name>.
+      const moved = exitCode === 0 ? /->\s+(\S+)/.exec(stdout)?.[1] : undefined
+      if (moved) await update($, picked, () => moved)
+      return { text: (stdout || stderr).trim() }
+    } catch (err) {
+      return { text: `acct failed: ${String(err)}` }
+    }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
     const { Box, Button, Text } = ui
     const Select = 'Select' in ui ? ui.Select : undefined
+    if (!where.app) await readEnv($)
     if (!where.app) {
       return <Text size="footnote" dimColor>This chat does not run in Claude Accounts. Open Claude through Claude Launcher.</Text>
+    }
+    if (!armed) {
+      armed = true
+      $.clock.after(0, () => { arm($); void begin($, false) })
     }
     const acct = await read($, account)
     const shown = await read($, picked)
@@ -296,39 +392,56 @@ export const register: Register = on => {
       }
     }
     // Dialogs take it from here (name, plan, sign-in); detached so the pane is not held while they wait.
+    // The path goes in as an argument, not into the command text, so no character in it can break the command.
     const addSubscription = async () => {
-      await $.process.run(['/bin/sh', '-c', `nohup /usr/bin/python3 '${ADD_PY()}' >/dev/null 2>&1 &`], { timeoutMs: 5000 })
-      $.ui.toast('Follow the dialogs to add a subscription.')
+      if (adding) return
+      adding = true
+      try {
+        const script = 'f="$1"; [ -f "$f" ] || { echo "no such file: $f" >&2; exit 3; }; [ -x /usr/bin/python3 ] || { echo "/usr/bin/python3 is missing" >&2; exit 4; }; nohup /usr/bin/python3 "$f" >/dev/null 2>&1 &'
+        const { exitCode, stdout, stderr } = await $.process.run(['/bin/sh', '-c', script, 'sh', ADD_PY()], { timeoutMs: 5000 })
+        $.ui.toast(exitCode === 0 ? 'Follow the dialogs to add a subscription.' : (stderr || stdout).trim() || `Could not start adding a subscription (exit code ${exitCode})`)
+      } catch (err) {
+        $.ui.toast(`Could not start adding a subscription: ${String(err)}`)
+      } finally {
+        adding = false
+      }
     }
 
     // One limit as a row: the window, a bar drawn to the plan's size and filled with what is left, the percent left
     // and when it resets; a thin mark stands where an even spend would be now (the share of the window still to go).
-    const resetText = (reset: number | null | undefined) => (reset ? when(reset) : 'not started')
+    // A window whose reset time has passed is over: its old percent says nothing about the new one.
+    const isOver = (reset: number | null | undefined) => !!reset && reset <= now
+    const resetText = (reset: number | null | undefined) => (isOver(reset) ? 'reset' : reset ? when(reset) : 'not started')
+    // One layout cell is 0.75 of a character in the desktop's font and exactly one in a terminal.
+    const cell = e.surface === 'terminal' ? 1 : 0.75
     // `resetCols`: the width of the reset column, the same for every row of a card, so all its bars start and end alike.
     const meter = (key: string, label: string, pct: number | null | undefined, reset: number | null | undefined,
-      size: number, windowMs: number, resetCols: number) => {
+      size: number, windowMs: number, resetCols: number, live: boolean) => {
+      const over = isOver(reset)
       const left = 100 - Math.max(0, Math.min(100, Math.round(pct ?? 0)))
       const timeLeft = reset ? Math.max(0, Math.min(100, Math.round(((reset - now) / windowMs) * 100))) : 100
-      const fill = pace(left, timeLeft)
+      const fill = live ? pace(left, timeLeft) : STALE_FILL
       const seg = (k: string, w: number, color: string) => w > 0 && <Box key={k} width={`${w}%`} height={1} backgroundColor={color} />
       // One row: the window, the percent left right next to it, then the bar over all the width that is left,
       // and the reset time at its own width, so no fixed columns eat the bar's room.
       return (
         <Box key={key} flexDirection="row" alignItems="center" gap="sm">
-          <Box width={5.5}>
+          <Box key={`label-${key}`} width={Math.ceil(7 * cell * 2) / 2}>
             <Text size="footnote" dimColor>{label}</Text>
           </Box>
-          <Box width={3} justifyContent="flex-end">
-            <Text size="footnote" weight="semibold" tabular>{`${left}%`}</Text>
+          <Box key={`pct-${key}`} width={Math.ceil(4 * cell)} justifyContent="flex-end">
+            <Text size="footnote" weight="semibold" tabular dimColor={!live}>{over ? '–' : `${left}%`}</Text>
           </Box>
           <Box flexGrow={1}>
             <Box key={`track-${key}`} flexDirection="row" height={1} width={`${size}%`} backgroundColor={TRACK}>
-              {left >= timeLeft
+              {over
+                ? []
+                : left >= timeLeft
                 ? [seg('a', timeLeft, fill), <Box key="m" width="2%" height={1} backgroundColor={MARK} />, seg('b', left - timeLeft, fill)]
                 : [seg('a', left, fill), seg('b', timeLeft - left, TRACK), <Box key="m" width="2%" height={1} backgroundColor={MARK} />]}
             </Box>
           </Box>
-          <Box width={resetCols} justifyContent="flex-end">
+          <Box key={`reset-${key}`} width={resetCols} justifyContent="flex-end">
             <Text size="caption" tabular dimColor>{resetText(reset)}</Text>
           </Box>
         </Box>
@@ -363,17 +476,22 @@ export const register: Register = on => {
       const p = probes[name]
       const key = name === acct ? 'mine' : name
       if (!p) return <Text size="footnote" dimColor>{none}</Text>
-      if (p.error) return <Box key={`error-${name}`}><Text size="footnote" dimColor>{`Couldn't check: ${p.error}`}</Text></Box>
-      if (p.five == null && p.seven == null) return <Text size="footnote" dimColor>No usage numbers from this plan</Text>
+      const hasNumbers = p.five != null || p.seven != null
+      if (p.error && !hasNumbers) return <Box key={`error-${name}`}><Text size="footnote" dimColor>{`Couldn't check: ${p.error}`}</Text></Box>
+      if (!hasNumbers) return <Text size="footnote" dimColor>No usage numbers from this plan</Text>
+      // After a failed check the entry keeps the last good numbers; `okAt` is when they were good.
       const stale = typeof p.at === 'number' && now - p.at > LIMITS_FRESH_MS
-      // A layout cell is wider than a character in this font, so the column takes 0.75 of the longest text, not rounded. The reset time is in the smaller `caption` size.
-      const resetCols = (0.75 * Math.max(
-        ...[p.five != null ? resetText(p.fiveReset) : '', p.seven != null ? resetText(p.sevenReset) : ''].map((s) => s.length)))
+      const live = !p.error && !stale
+      const fiveText = p.five != null ? resetText(p.fiveReset) : ''
+      const sevenText = p.seven != null ? resetText(p.sevenReset) : ''
+      // A layout cell is narrower than a character in the desktop's font, so the column takes `cell` of the longest text, not rounded. The reset time is in the smaller `caption` size.
+      const resetCols = cell * Math.max(fiveText.length, sevenText.length)
       return (
         <Box flexDirection="column" gap="sm">
-          {stale && <Box key={`stale-${name}`}><Text size="footnote" color="warning">{`Not live, last checked ${when(p.at!)}`}</Text></Box>}
-          {p.five != null && meter(`${key}-5`, '5 hours', p.five, p.fiveReset, barOf(name), WINDOW_MS.five, resetCols)}
-          {p.seven != null && meter(`${key}-7`, 'Week', p.seven, p.sevenReset, barOf(name), WINDOW_MS.seven, resetCols)}
+          {p.error && <Box key={`error-${name}`}><Text size="footnote" color="warning">{`Not live: couldn't check (${p.error}). Numbers from ${typeof p.okAt === 'number' ? `${when(p.okAt)}, ${ago(now - p.okAt)}` : 'an earlier check'}`}</Text></Box>}
+          {!p.error && stale && <Box key={`stale-${name}`}><Text size="footnote" color="warning">{`Not live, last checked ${when(p.at!)}, ${ago(now - p.at!)}`}</Text></Box>}
+          {p.five != null && meter(`${key}-5`, '5 hours', p.five, p.fiveReset, barOf(name), WINDOW_MS.five, resetCols, live)}
+          {p.seven != null && meter(`${key}-7`, 'Week', p.seven, p.sevenReset, barOf(name), WINDOW_MS.seven, resetCols, live)}
         </Box>
       )
     }

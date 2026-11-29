@@ -3,6 +3,11 @@
 #
 #   claude-nudge "Title" "What exactly needs doing" [--key KEY]
 #   claude-nudge [--key KEY] -- "$TITLE" "$BODY"   # text that may start with --key
+#   claude-nudge TITLE BODY --key KEY --option "Да" --option "Нет"   # up to 4 answer buttons
+#
+# With --option the card shows each as a button plus "✏️ Другое" (opens the chat).
+# `hs -c 'return claudeNudgeOutcome("KEY")'` then says what was done once the card is
+# gone: `chose:N` (N-th option, from 1), `opened` (the card or Другое) or `dismissed` (✕).
 #
 # With --key, a later card with the same key replaces this one, and
 # `hs -c 'return claudeNudgeState("KEY")'` says whether it is still `open`, held
@@ -16,16 +21,20 @@ set -euo pipefail
 
 KEY=""
 POS=()
+OPTS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --key) KEY="${2:?usage: claude-nudge TITLE BODY [--key KEY]}"; shift 2 ;;
     --key=*) KEY="${1#--key=}"; shift ;;
+    --option) OPTS+=("${2:?--option needs a text}"); shift 2 ;;
+    --option=*) OPTS+=("${1#--option=}"); shift ;;
     --) shift; POS+=("$@"); break ;;
     *) POS+=("$1"); shift ;;
   esac
 done
 TITLE="${POS[0]:?usage: claude-nudge TITLE BODY [--key KEY]}"
 BODY="${POS[1]:-}"
+[ "${#OPTS[@]}" -le 4 ] || { echo "claude-nudge: at most 4 --option, got ${#OPTS[@]}" >&2; exit 2; }
 SESSION="${CLAUDE_CODE_HOST_SESSION_ID:-}"
 [[ "$SESSION" =~ ^local_[0-9a-f-]+$ ]] || SESSION=""
 
@@ -36,5 +45,11 @@ esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk 'BEGIN{ORS=""} NR>
 HS=$(command -v hs || ls {,"$HOME"}/Applications/Hammerspoon.app/Contents/Frameworks/hs/hs 2>/dev/null | head -1 || true)
 [ -n "$HS" ] || { echo "claude-nudge: Hammerspoon's hs not found (brew install --cask hammerspoon)" >&2; exit 1; }
 ARGS="\"$(esc "$TITLE")\", \"$(esc "$BODY")\", \"$SESSION\""
-[ -z "$KEY" ] || ARGS="$ARGS, \"\", \"$(esc "$KEY")\""
+if [ "${#OPTS[@]}" -gt 0 ]; then
+  LIST=""
+  for o in "${OPTS[@]}"; do LIST="$LIST\"$(esc "$o")\", "; done
+  ARGS="$ARGS, \"\", \"$(esc "$KEY")\", {${LIST%, }}"
+elif [ -n "$KEY" ]; then
+  ARGS="$ARGS, \"\", \"$(esc "$KEY")\""
+fi
 "$HS" -c "claudeNudge($ARGS)" </dev/null >/dev/null

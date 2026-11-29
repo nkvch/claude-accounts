@@ -14,6 +14,7 @@ end
 function Q.ensure(s)
     s.unknownRuns = s.unknownRuns or 0
     s.seen = s.seen or {}  -- key -> time it was last raised; this Lua session only
+    s.outcome = s.outcome or {}  -- key -> what the user did with its card: chose:N, opened, dismissed
     return s
 end
 
@@ -36,9 +37,18 @@ end
 local SEEN_TTL_S = 7 * 24 * 3600
 function Q.markSeen(s, key, now)
     s.seen[key] = now
+    s.outcome[key] = nil  -- a re-ask starts over
     for k, at in pairs(s.seen) do
-        if now - at > SEEN_TTL_S then s.seen[k] = nil end
+        if now - at > SEEN_TTL_S then s.seen[k], s.outcome[k] = nil, nil end
     end
+end
+
+function Q.record(s, key, outcome)
+    if key then s.outcome[key] = outcome end
+end
+
+function Q.outcomeOf(s, key)
+    return s.outcome[key] or ""
 end
 
 -- The detector prints one word; anything else, or no answer, is `unknown`.

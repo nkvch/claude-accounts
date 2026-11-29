@@ -776,6 +776,104 @@ test("state of no key is unknown", function()
     eq(claudeNudgeState(nil), "unknown")
 end)
 
+
+-- ---------------------------------------------------------------- answer buttons
+local function buttonIds(c)
+    local ids, seen = {}, {}
+    for _, e in ipairs(c:elements()) do
+        if e.id and e.id ~= "close" and not seen[e.id] then seen[e.id] = true; ids[#ids + 1] = e.id end
+    end
+    return ids
+end
+
+test("a card with options shows each option as a button and Другое; without options there are no buttons", function()
+    fresh()
+    claudeNudge("A", "a", "local_1", "", "k1", { "Да, вносить", "Нет, не надо" })
+    claudeNudge("B", "b", "local_1", "", "k2")
+    local texts = table.concat(live()[1]:texts(), "|")
+    assert(texts:find("Да, вносить", 1, true) and texts:find("Нет, не надо", 1, true), "options must be on the card")
+    eq(#buttonIds(live()[1]), 3, "two options and Другое")
+    eq(#buttonIds(live()[2]), 0, "no options, no buttons")
+end)
+
+test("at most four options become buttons", function()
+    fresh()
+    claudeNudge("A", "a", "local_1", "", "k", { "1", "2", "3", "4", "5", "6" })
+    eq(#buttonIds(live()[1]), 5, "four options and Другое")
+end)
+
+test("clicking an option answers with its number, opens no chat and takes the card down", function()
+    fresh()
+    claudeNudge("A", "a", "local_1", "", "k", { "Да", "Нет", "Позже" })
+    eq(claudeNudgeOutcome("k"), "", "nothing yet")
+    live()[1]:click("opt2")
+    eq(#live(), 0)
+    eq(claudeNudgeState("k"), "gone")
+    eq(claudeNudgeOutcome("k"), "chose:2")
+    eq(#opened(), 0, "an answer does not open the chat")
+end)
+
+test("Другое and a click on the card open the chat; the X is only a dismissal", function()
+    fresh()
+    claudeNudge("A", "a", "local_aaa", "", "k1", { "Да" })
+    claudeNudge("B", "b", "local_bbb", "", "k2", { "Да" })
+    claudeNudge("C", "c", "local_ccc", "", "k3", { "Да" })
+    live()[1]:click("other")
+    live()[1]:click(nil)
+    live()[1]:click("close")
+    eq(claudeNudgeOutcome("k1"), "opened")
+    eq(claudeNudgeOutcome("k2"), "opened")
+    eq(claudeNudgeOutcome("k3"), "dismissed")
+    eq(#opened(), 2, "only the two opens start the chat")
+    assert(opened()[1].args[3]:find("local_aaa", 1, true), "Другое opens the chat that raised the card")
+end)
+
+test("a card without options: click opens, X dismisses", function()
+    fresh()
+    claudeNudge("A", "a", "local_1", "", "k1")
+    claudeNudge("B", "b", "local_2", "", "k2")
+    live()[1]:click(nil)
+    live()[1]:click("close")
+    eq(claudeNudgeOutcome("k1"), "opened")
+    eq(claudeNudgeOutcome("k2"), "dismissed")
+end)
+
+test("a re-ask under the same key forgets the old outcome; a card taken down by the caller has none", function()
+    fresh()
+    claudeNudge("A", "a", "local_1", "", "k", { "Да" })
+    live()[1]:click("opt1")
+    claudeNudge("A", "a", "local_1", "", "k", { "Да" })
+    eq(claudeNudgeOutcome("k"), "", "open again")
+    claudeNudgeDismissKey("k")
+    eq(claudeNudgeState("k"), "gone")
+    eq(claudeNudgeOutcome("k"), "", "nobody clicked")
+    eq(claudeNudgeOutcome("never"), "")
+end)
+
+test("options survive being held back during a share", function()
+    fresh()
+    H.truth = "sharing"; poll()
+    claudeNudge("A", "a", "local_1", "", "k", { "Да", "Нет" })
+    eq(claudeNudgeOutcome("k"), "", "queued")
+    H.truth = "idle"; poll()
+    live()[1]:click("opt2")
+    eq(claudeNudgeOutcome("k"), "chose:2")
+end)
+
+test("in a summary a row click is opened and the X is dismissed for every card in it", function()
+    fresh()
+    H.truth = "sharing"; poll()
+    claudeNudge("A", "a", "local_aaa", "", "ka", { "Да" })
+    claudeNudge("B", "b", "local_bbb", "", "kb")
+    claudeNudge("C", "c", "local_ccc", "", "kc")
+    H.truth = "idle"; poll()
+    live()[1]:click("row1")
+    eq(claudeNudgeOutcome("ka"), "opened")
+    live()[1]:click("close")
+    eq(claudeNudgeOutcome("kb"), "dismissed")
+    eq(claudeNudgeOutcome("kc"), "dismissed")
+end)
+
 -- ---------------------------------------------------------------- run
 local failed = 0
 for _, name in ipairs(order) do

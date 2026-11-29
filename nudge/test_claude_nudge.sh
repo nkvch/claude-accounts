@@ -84,6 +84,51 @@ LUA
 dd "-- then --key title"  "--key" "body"
 dd "-- then --key= body"  "Title" "--key=x"
 
+# Options arrive as a Lua table of the exact strings, in order, without ever being code.
+opt() {  # opt NAME EXPECTED_COUNT OPTION...
+  local name="$1" count="$2"; shift 2
+  local args=(T B --key k1) o
+  for o in "$@"; do args+=(--option "$o"); done
+  printf '%s\0' "$@" > "$TMP/options"
+  PATH="$TMP/bin:$PATH" CLAUDE_CODE_HOST_SESSION_ID="$SID" "$HERE/claude-nudge" "${args[@]}"
+  if lua - "$TMP" "$count" <<'LUA'
+local dir, count = arg[1], tonumber(arg[2])
+local function slurp(n) local f = assert(io.open(dir .. "/" .. n, "rb")); local s = f:read("a"); f:close(); return s end
+pwned = false
+os.execute = function() pwned = true end
+local got
+function claudeNudge(...) got = table.pack(...) end
+assert(load(slurp("call.lua")))()
+assert(not pwned, "code ran")
+assert(got.n == 6 and got[5] == "k1", "options call has six arguments, got " .. got.n)
+local want = {}
+for o in slurp("options"):gmatch("([^\0]*)\0") do want[#want + 1] = o end
+assert(#want == count and #got[6] == count, "option count")
+for i, o in ipairs(want) do assert(got[6][i] == o, "option " .. i .. " differs") end
+LUA
+  then echo "ok   $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
+}
+opt "options"           2 "Да, вносить" "Нет"
+opt "options quotes"    2 'a"b' 'back\slash and \n'
+opt "options injection" 1 '"}); os.execute("x"); ({"'
+opt "options newline"   1 $'one\ntwo'
+opt "four options"      4 a b c d
+
+printf '%s' 0 > "$TMP/options"
+if PATH="$TMP/bin:$PATH" "$HERE/claude-nudge" T B --option 1 --option 2 --option 3 --option 4 --option 5 2>/dev/null; then
+  echo "FAIL five options refused"; fails=$((fails + 1)); else echo "ok   five options refused"; fi
+
+# Without options the call keeps its old shape (the earlier checks above); options without --key still reach Lua.
+PATH="$TMP/bin:$PATH" "$HERE/claude-nudge" T B --option x
+if lua - "$TMP" <<'LUA'
+local f = assert(io.open(arg[1] .. "/call.lua", "rb")); local src = f:read("a"); f:close()
+local got
+function claudeNudge(...) got = table.pack(...) end
+assert(load(src))()
+assert(got.n == 6 and got[5] == "" and got[6][1] == "x")
+LUA
+then echo "ok   options without key"; else echo "FAIL options without key"; fails=$((fails + 1)); fi
+
 # Without Hammerspoon the command says so and fails; it does not die with a bare "command not found".
 # A copy of the script looks for the app under a name that is not there, and PATH has no hs.
 mkdir "$TMP/nohs" "$TMP/nohs/tools"

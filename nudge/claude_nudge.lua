@@ -3,7 +3,9 @@
 -- raised by nudge/claude-nudge. A click runs the card's
 -- action (a shell command string, or an argv table run without a shell — the
 -- user-browser notify hook passes one) or opens the chat that raised it, then
--- dismisses it. The ✕ only dismisses.
+-- dismisses it. The ✕ only dismisses. A card may carry up to 4 answer buttons
+-- (options) plus "Другое", which opens the chat like a click on the card. What the
+-- user did is kept for claudeNudgeOutcome(key): chose:N, opened or dismissed.
 --
 -- While the screen is shared or recorded (nudge/claude-share-state says so) or the
 -- quiet mode is on (ctrl+alt+cmd+Q), no card is drawn: it waits in a queue and,
@@ -124,7 +126,10 @@ function claudeNudgeDismissKey(key, returnFocus)
     return true
 end
 
-local function drawCard(title, body, session, action, key)
+local MAX_OPTIONS, BTN_H, BTN_GAP, BTN_CHARS = 4, 26, 6, 40
+
+local function drawCard(title, body, session, action, key, options)
+    options = options or {}
     local screen = screenFrame()
     if not screen then
         print("claude-nudge: no screen, card not shown: " .. tostring(title))
@@ -138,7 +143,8 @@ local function drawCard(title, body, session, action, key)
         lines = lines + math.max(1, math.ceil((utf8.len(seg) or #seg) / 42))
     end
     local bodyH = math.max(20, lines * 19)
-    local h = titleH + bodyH + pad * 2 + 14
+    local buttonsH = #options > 0 and (#options + 1) * (BTN_H + BTN_GAP) or 0
+    local h = titleH + bodyH + pad * 2 + 14 + buttonsH
     local x = screen.x + screen.w - w - 20
     local c = hs.canvas.new({ x = x, y = screen.y + 40, w = w, h = h })
     c:level(hs.canvas.windowLevels.overlay)
@@ -159,7 +165,7 @@ local function drawCard(title, body, session, action, key)
              textSize = 13, textFont = "Menlo",
              frame = { x = pad, y = pad + titleH - 6, w = w - pad * 2, h = bodyH + 8 } }
     c[5] = { type = "text",
-             text = action and "нажми — откроется окно" or session and "нажми — откроется чат" or "нажми, чтобы закрыть",
+             text = #options > 0 and "" or action and "нажми — откроется окно" or session and "нажми — откроется чат" or "нажми, чтобы закрыть",
              textColor = { white = 0.45, alpha = 1 },
              textSize = 10, textFont = "Menlo",
              frame = { x = pad, y = h - pad - 4, w = w - pad * 2, h = 14 } }
@@ -168,11 +174,32 @@ local function drawCard(title, body, session, action, key)
              textColor = { white = 0.6, alpha = 1 }, textSize = 15,
              frame = { x = w - 30, y = 8, w = 22, h = 22 } }
 
+    local top = pad + titleH - 6 + bodyH + 8
+    for i = 1, #options + (#options > 0 and 1 or 0) do
+        local id = options[i] and ("opt" .. i) or "other"
+        local label = options[i] and Q.cut(options[i]:gsub("%s+", " "), BTN_CHARS) or "✏️ Другое"
+        c[#c + 1] = { type = "rectangle", action = "fill", id = id, trackMouseUp = true,
+                 fillColor = { red = 0.20, green = 0.17, blue = 0.12, alpha = 1 },
+                 roundedRectRadii = { xRadius = 6, yRadius = 6 },
+                 frame = { x = pad, y = top, w = w - pad * 2, h = BTN_H } }
+        c[#c + 1] = { type = "text", text = label, id = id, trackMouseUp = true,
+                 textColor = { red = 0.98, green = 0.72, blue = 0.30, alpha = 1 },
+                 textSize = 13, textFont = "Menlo",
+                 frame = { x = pad + 8, y = top + 4, w = w - pad * 2 - 16, h = BTN_H - 4 } }
+        top = top + BTN_H + BTN_GAP
+    end
+
     c:clickActivating(false)
     c:mouseCallback(function(canvas, event, id)
         if event == "mouseUp" then
             claudeNudgeDismiss(canvas)  -- first: a failing action must not leave the card
-            if id ~= "close" then
+            local n = tonumber((id or ""):match("^opt(%d+)$"))
+            if id == "close" then
+                Q.record(claudeNudgeQueue, key, "dismissed")
+            elseif n and options[n] then
+                Q.record(claudeNudgeQueue, key, "chose:" .. n)
+            else
+                Q.record(claudeNudgeQueue, key, "opened")
                 local ok, err = pcall(activate, action, session, key)
                 if not ok then hs.alert.show("Не открылось: " .. tostring(err):sub(1, 160), 6) end
             end
@@ -182,7 +209,7 @@ local function drawCard(title, body, session, action, key)
     c:show(0.2)
 
     table.insert(claudeNudges, { canvas = c, key = key,
-        item = { title = title, body = body, session = session, action = action, key = key, at = os.time() } })
+        item = { title = title, body = body, session = session, action = action, key = key, options = options, at = os.time() } })
     relayout()
     return true
 end
@@ -251,6 +278,7 @@ local function drawSummary(items)
         if event ~= "mouseUp" then return end
         if id == "close" then
             claudeNudgeDismiss(canvas)
+            for _, it in ipairs(items) do Q.record(claudeNudgeQueue, it.key, "dismissed") end
             return
         end
         local row = rows[tonumber((id or ""):match("^row(%d+)$"))]
@@ -263,6 +291,7 @@ local function drawSummary(items)
             end
         end
         claudeNudgeDismiss(canvas)
+        Q.record(claudeNudgeQueue, row.item.key, "opened")
         local ok, err = pcall(activate, row.item.action, row.item.session, row.item.key)
         if not ok then hs.alert.show("Не открылось: " .. tostring(err):sub(1, 160), 6) end
         showItems(entry.summary)
@@ -279,7 +308,7 @@ end
 function showItems(items)
     if #items == 1 then
         local it = items[1]
-        return drawCard(it.title, it.body, it.session, it.action, it.key)
+        return drawCard(it.title, it.body, it.session, it.action, it.key, it.options)
     elseif #items > 1 then
         return drawSummary(items)
     end
@@ -402,8 +431,21 @@ function claudeNudgeState(key)
     return Q.stateOf(claudeNudgeQueue, key, isOpen)
 end
 
-function claudeNudge(title, body, session, action, key)
+-- What the user did with a card that is no longer on screen: "chose:N" (the N-th
+-- option button), "opened" (the card, or "Другое", opened the chat) or "dismissed"
+-- (the ✕); "" while it is open or queued, and for a card taken down by the caller.
+function claudeNudgeOutcome(key)
+    if claudeNudgeState(key) ~= "gone" then return "" end
+    return Q.outcomeOf(claudeNudgeQueue, key)
+end
+
+function claudeNudge(title, body, session, action, key, options)
     if session == "" then session = nil end
+    local kept = {}
+    for _, o in ipairs(type(options) == "table" and options or {}) do
+        if type(o) == "string" and o ~= "" and #kept < MAX_OPTIONS then kept[#kept + 1] = o end
+    end
+    options = #kept > 0 and kept or nil
     if action == "" or (type(action) == "table" and #action == 0) then action = nil end
     if key == "" then key = nil end
     if key then Q.markSeen(claudeNudgeQueue, key, os.time()) end
@@ -414,10 +456,10 @@ function claudeNudge(title, body, session, action, key)
     end
     freshCheck()
     if Q.suppressed(claudeNudgeQueue) then
-        Q.enqueue(claudeNudgeQueue, { title = title, body = body, session = session, action = action, key = key, at = os.time() })
+        Q.enqueue(claudeNudgeQueue, { title = title, body = body, session = session, action = action, key = key, options = options, at = os.time() })
         return true
     end
-    return drawCard(title, body, session, action, key)
+    return drawCard(title, body, session, action, key, options)
 end
 
 -- Entry points for a user-browser notify hook. The hook writes every value it

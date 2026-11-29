@@ -381,3 +381,156 @@ test("a desktop token that reaches the hook after the env is built is kept and p
   assert.strictEqual(logic.noteDesktopToken(state, undefined), undefined);
   assert.strictEqual(state.desktopToken, "late-desktop-token");
 });
+
+// --- probe failures, broken files, safe writes ---
+
+const hookLog = () => { try { return fs.readFileSync(path.join(HOME, "state/hook.log"), "utf8").split("\n").filter(Boolean); } catch { return []; } };
+const limitsFile = () => JSON.parse(fs.readFileSync(path.join(HOME, "state/limits.json"), "utf8"));
+const withFetch = async (impl, fn) => {
+  const real = globalThis.fetch;
+  globalThis.fetch = impl;
+  try { return await fn(); } finally { globalThis.fetch = real; }
+};
+const answer = (status, headers = {}, body = {}) => async () => ({
+  ok: status < 400, status, headers: { get: (k) => headers[k] ?? null }, json: async () => body,
+});
+const GOOD_HEADERS = {
+  "anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-7d-utilization": "0.2",
+  "anthropic-ratelimit-unified-5h-reset": "1900000000", "anthropic-ratelimit-unified-7d-reset": "1900500000",
+  "anthropic-ratelimit-unified-status": "allowed",
+};
+
+test("a failed probe keeps the last good numbers, adds the error, and says so in hook.log without the token", async () => {
+  const state = { chosen: new Map() };
+  await withFetch(answer(200, GOOD_HEADERS), () => logic.refreshLimits(state));
+  const first = limitsFile().cr;
+  assert.strictEqual(first.seven, 20);
+  assert.strictEqual(first.error, undefined);
+
+  await withFetch(answer(529), () => logic.refreshLimits(state));
+  const entry = limitsFile().cr;
+  assert.strictEqual(entry.seven, first.seven);
+  assert.strictEqual(entry.five, first.five);
+  assert.strictEqual(entry.sevenReset, first.sevenReset);
+  assert.strictEqual(entry.okAt, first.at);
+  assert.ok(entry.error);
+  assert.ok(entry.at >= first.at);
+
+  // A second failure still points at the last good measurement, not at the first failure.
+  await withFetch(answer(529), () => logic.refreshLimits(state));
+  assert.strictEqual(limitsFile().cr.okAt, first.at);
+  assert.strictEqual(limitsFile().cr.seven, first.seven);
+
+  const lines = hookLog().filter((l) => l.includes("limits:") && l.includes("cr") && l.includes("529"));
+  assert.ok(lines.length >= 2);
+  assert.ok(!hookLog().some((l) => l.includes("fake-cr")));
+});
+
+test("a failed probe with nothing good before it stores just the error", async () => {
+  write("state/limits.json", {});
+  await withFetch(answer(500), () => logic.refreshLimits({ chosen: new Map() }));
+  const entry = limitsFile().cr;
+  assert.ok(entry.error);
+  assert.strictEqual(entry.seven, undefined);
+  assert.strictEqual(entry.okAt, undefined);
+});
+
+test("an entry with an error and old numbers is never picked, and the session falls back as before", () => {
+  const stale = { ...good(), seven: 0, error: "HTTP 529", at: Date.now(), okAt: Date.now() - 60000 };
+  write("state/limits.json", { cr: stale, bk: good() });
+  assert.strictEqual(logic.best(logic.config()).name, "bk");
+  const state = { chosen: new Map() };
+  write("state/overrides.json", { pinned: "cr" });
+  assert.strictEqual(run("pinned", state).CC_ACCOUNT, "bk");
+});
+
+test("a broken overrides.json is not overwritten, and the new chat is still placed", () => {
+  const garbage = '{"other-session": "bk", "half';
+  write("state/overrides.json", garbage);
+  const env = run("fresh-chat", { chosen: new Map() });
+  assert.strictEqual(env.CC_ACCOUNT, "cr");
+  assert.strictEqual(fs.readFileSync(path.join(HOME, "state/overrides.json"), "utf8"), garbage);
+});
+
+test("remembering a choice keeps the other sessions' choices and leaves no temp files", () => {
+  write("state/overrides.json", { other: "bk" });
+  run("fresh-chat", { chosen: new Map() });
+  assert.deepStrictEqual(overrides(), { other: "bk", "fresh-chat": "cr" });
+  assert.deepStrictEqual(fs.readdirSync(path.join(HOME, "state")).filter((f) => f.endsWith(".tmp")), []);
+});
+
+test("a broken accounts.json still means no accounts, and is logged once per version of the file", () => {
+  const file = path.join(HOME, "accounts.json");
+  const before = hookLog().length;
+  fs.writeFileSync(file, '{"accounts": {');
+  assert.deepStrictEqual(logic.config().accounts, {});
+  logic.config(); logic.config();
+  assert.strictEqual(hookLog().length - before, 1);
+
+  fs.writeFileSync(file, '{"accounts": {"x"');
+  logic.config(); logic.config();
+  assert.strictEqual(hookLog().length - before, 2);
+
+  config();
+  assert.ok(logic.config().accounts.cr);
+  fs.writeFileSync(file, "{");
+  logic.config();
+  assert.strictEqual(hookLog().length - before, 3);
+  config();
+});
+
+// --- acct <name> ---
+
+const SID = "local_0123abcd-4567-89ef-0123-456789abcdef";
+const acctIn = (home, sid, ...args) => spawnSync("bash", [ACCT, ...args], {
+  env: { ...process.env, CLAUDE_ACCOUNTS_HOME: home, CLAUDE_CODE_HOST_SESSION_ID: sid }, encoding: "utf8",
+});
+const homeWith = (accounts, tokens = "CC_TOKEN_CR=fake-cr\n") => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "acct-sid-"));
+  fs.writeFileSync(path.join(home, "accounts.json"), JSON.stringify({ accounts }));
+  if (tokens !== undefined) fs.writeFileSync(path.join(home, "tokens.env"), tokens);
+  return home;
+};
+
+test("acct <name> moves the session, keeps other sessions' overrides, and asks for a restart", () => {
+  const home = homeWith({ default: {}, cr: { tokenKey: "CC_TOKEN_CR" } });
+  fs.mkdirSync(path.join(home, "state"));
+  fs.writeFileSync(path.join(home, "state/overrides.json"), JSON.stringify({ other: "cr" }));
+  const r = acctIn(home, SID, "cr");
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(home, "state/overrides.json"), "utf8")), { other: "cr", [SID]: "cr" });
+  assert.ok(fs.existsSync(path.join(home, "state/restart", SID)));
+  assert.deepStrictEqual(fs.readdirSync(path.join(home, "state")).filter((f) => f.startsWith(".")), []);
+});
+
+test("acct refuses a session id that is not one the app generates, and touches no file", () => {
+  const home = homeWith({ default: {}, cr: { tokenKey: "CC_TOKEN_CR" } });
+  const victim = path.join(home, "victim");
+  fs.writeFileSync(victim, "keep me");
+  const r = acctIn(home, "../../victim", "cr");
+  assert.notStrictEqual(r.status, 0);
+  assert.strictEqual(fs.readFileSync(victim, "utf8"), "keep me");
+  assert.ok(!fs.existsSync(path.join(home, "state")));
+});
+
+test("acct <name> for an account without a token says so, exits non-zero and moves nothing", () => {
+  const home = homeWith({ default: {}, cr: { tokenKey: "CC_TOKEN_CR" }, bk: { tokenKey: "CC_TOKEN_BK" }, bare: {} });
+  for (const name of ["bk", "bare"]) {
+    const r = acctIn(home, SID, name);
+    assert.notStrictEqual(r.status, 0, name);
+    assert.ok(!fs.existsSync(path.join(home, "state/restart", SID)), name);
+    assert.ok(!fs.existsSync(path.join(home, "state/overrides.json")), name);
+  }
+  assert.strictEqual(acctIn(home, SID, "default").status, 0);
+});
+
+test("acct <name> leaves a broken overrides.json as it is and fails", () => {
+  const home = homeWith({ default: {}, cr: { tokenKey: "CC_TOKEN_CR" } });
+  fs.mkdirSync(path.join(home, "state"));
+  const garbage = '{"other": "cr", "half';
+  fs.writeFileSync(path.join(home, "state/overrides.json"), garbage);
+  const r = acctIn(home, SID, "cr");
+  assert.notStrictEqual(r.status, 0);
+  assert.strictEqual(fs.readFileSync(path.join(home, "state/overrides.json"), "utf8"), garbage);
+  assert.ok(!fs.existsSync(path.join(home, "state/restart", SID)));
+});

@@ -64,13 +64,19 @@ fi
 
 if "$HERE/build.sh"; then
   # Claude is not running here, so the session folders are safe to touch (no-op unless configured).
-  /usr/bin/python3 "$HERE/merge_sessions.py"
+  /usr/bin/python3 "$HERE/merge_sessions.py"; merge_rc=$?
+  if [ "$merge_rc" -ne 0 ]; then
+    echo "merge_sessions.py failed (exit $merge_rc): session folders were not merged"
+    osascript -e "display notification \"Merging the session folders failed; Claude still opens. Details: $LOG\" with title \"Claude Accounts\""
+  fi
   own_bundle_id
   open -a "$DST"
 elif [ -d "$DST" ]; then
-  osascript -e 'display notification "The new Claude version did not take the patch yet; opened the previous version." with title "Claude Accounts"'
+  echo "build.sh failed: opening the previous patched copy"
+  osascript -e "display notification \"Could not build the patched copy of the new Claude (the patch or the build failed); opened the previous one. Details: $LOG\" with title \"Claude Accounts\""
   own_bundle_id
   open -a "$DST"
 else
-  osascript -e "display notification \"The patch did not apply to this Claude version. Details: $LOG\" with title \"Claude Accounts\""
+  echo "build.sh failed and there is no previous patched copy: nothing opened"
+  osascript -e "display notification \"Could not build the patched copy and there is no previous one, so nothing was opened. Details: $LOG\" with title \"Claude Accounts\""
 fi

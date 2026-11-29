@@ -45,7 +45,8 @@ def probe(token):
             h = r.headers
     except urllib.error.HTTPError as e:
         h = e.headers
-        if not h.get("anthropic-ratelimit-unified-5h-utilization"):
+        # Ultra plans have no 5-hour window: only the weekly headers tell a limit answer from a failure.
+        if not h.get("anthropic-ratelimit-unified-7d-utilization"):
             return {"error": f"HTTP {e.code}"}
     except Exception as e:  # network down, timeout
         return {"error": type(e).__name__}
@@ -70,7 +71,17 @@ for name, acct in accounts.items():
 # The desktop login has no token here: the app's hook probes it with the desktop's own token
 # (logic.js refreshLimits, every 10 minutes); take its numbers while they are fresh.
 LIMITS = os.path.join(config.STATE, "limits.json")
-desktop = (json.load(open(LIMITS)) if os.path.exists(LIMITS) else {}).get("default")
-if "default" in accounts and desktop and desktop.get("seven") is not None and time.time() * 1000 - desktop.get("at", 0) < 30 * 60 * 1000:
+def read_limits():
+    try:
+        with open(LIMITS, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):  # missing, or caught while the hook is rewriting it
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+desktop = read_limits().get("default")
+# An entry with `error` is a failed probe that only keeps the last good numbers for display (logic.js).
+if "default" in accounts and isinstance(desktop, dict) and not desktop.get("error") and desktop.get("seven") is not None and time.time() * 1000 - desktop.get("at", 0) < 30 * 60 * 1000:
     out["default"] = {"label": accounts["default"].get("label", "Desktop login"), **{k: desktop.get(k) for k in ("five", "seven", "fiveReset", "sevenReset")}}
 print(json.dumps(out))

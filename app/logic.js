@@ -34,8 +34,47 @@ function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; }
 }
 
+// Like readJson, but tells "not there" ({ missing }) from "there and broken" ({ broken }).
+function readObject(file) {
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch (e) { return e.code === "ENOENT" ? { missing: true } : { broken: e.message }; }
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? { value: v } : { broken: "top level is not an object" };
+  } catch (e) { return { broken: e.message }; }
+}
+
+// Write next to the target and rename over it, so a reader never sees half a file and a crash
+// never leaves it truncated. Keeps the mode of the file it replaces (a symlink is followed).
+function writeAtomic(file, text, mode = 0o600) {
+  let target = file;
+  try { target = fs.realpathSync(file); mode = fs.statSync(target).mode & 0o7777; } catch {}
+  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    fs.writeFileSync(tmp, text, { mode });
+    fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, target);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw e;
+  }
+}
+
+// A broken accounts.json still reads as "no accounts" (every session then runs on the desktop
+// login), but it is said out loud, once per version of the file. The marker lives on globalThis
+// because hook.js loads this file afresh on every call.
 function config() {
-  return readJson(path.join(HOME, "accounts.json"), { accounts: {}, rules: [] });
+  const file = path.join(HOME, "accounts.json");
+  const r = readObject(file);
+  if (r.missing) return { accounts: {}, rules: [] };
+  if (!r.broken) { globalThis.__ccAcctsBroken = undefined; return r.value; }
+  let sig = r.broken;
+  try { const st = fs.statSync(file); sig = `${st.mtimeMs}:${st.size}`; } catch {}
+  if (globalThis.__ccAcctsBroken !== sig) {
+    globalThis.__ccAcctsBroken = sig;
+    log(`accounts.json is unreadable (${r.broken}); every session runs on the desktop login until it is fixed`);
+  }
+  return { accounts: {}, rules: [] };
 }
 
 // Tokens sit in a dotenv file: accounts.json `envFile`, or HOME/tokens.env.
@@ -57,8 +96,12 @@ function record(cfg, sessionId) {
   return readJson(path.join(root, cfg.sessionStore, `${sessionId}.json`), undefined);
 }
 
+// A broken overrides.json is left alone: rewriting it from {} would wipe every other session's choice.
 function remember(sessionId, name) {
-  try { fs.writeFileSync(OVERRIDES, JSON.stringify({ ...readJson(OVERRIDES, {}), [sessionId]: name }, null, 1)); } catch {}
+  const cur = readObject(OVERRIDES);
+  if (cur.broken) { log(`overrides.json is unreadable (${cur.broken}); not remembering ${sessionId} -> ${name}, file left as it is`); return; }
+  try { writeAtomic(OVERRIDES, JSON.stringify({ ...(cur.value || {}), [sessionId]: name }, null, 1)); }
+  catch (e) { log(`overrides.json: cannot save ${sessionId} -> ${name}: ${e.message}`); }
 }
 
 // Unused weekly limit per hour left until the weekly reset, in Pro-weeks (the plan's `proX`
@@ -186,7 +229,7 @@ async function probe(token) {
     if (r.ok && !h("7d-utilization")) return { unknown: true, status: "allowed", at: Date.now() };
     if (!h("7d-utilization")) {
       const body = await r.json().catch(() => ({}));
-      return { error: body.error?.details?.error_code || `HTTP ${r.status}`, at: Date.now() };
+      return { error: body.error?.details?.error_code || `HTTP ${r.status}`, at: Date.now(), http: r.status };
     }
     const five = h("5h-utilization");
     return {
@@ -202,14 +245,33 @@ async function probe(token) {
   }
 }
 
+// limits.json, one entry per account. A good probe stores the numbers and `at` (when they were
+// measured). A failed probe keeps the last good numbers and adds
+//   error  what failed (an error code, "HTTP <status>", or the exception name)
+//   at     when this probe failed
+//   okAt   when the kept numbers were measured (missing when there never were any)
+// so `error` set means "do not trust this entry for a choice", and the numbers are only for
+// display: show them with the error and the age `now - okAt`.
+function failedEntry(prev, failed) {
+  const { error, at } = failed;
+  if (!prev) return { error, at };
+  const { error: _e, at: prevAt, okAt, ...good } = prev;
+  const since = prev.error ? okAt : prevAt;
+  return since ? { ...good, error, at, okAt: since } : { error, at };
+}
+
 exports.refreshLimits = async (state) => {
   const cfg = config();
   const out = readJson(LIMITS, {});
   for (const [name, acct] of Object.entries(cfg.accounts || {})) {
     const token = name === "default" ? state.desktopToken : acct.tokenKey && envValue(acct.tokenKey);
-    if (token) out[name] = await probe(token);
+    if (!token) continue;
+    const r = await probe(token);
+    if (!r.error) { out[name] = r; continue; }
+    log(`limits: probe of ${name} failed: ${r.error}${r.http ? ` (HTTP ${r.http})` : ""}`);
+    out[name] = failedEntry(out[name], r);
   }
-  try { fs.writeFileSync(LIMITS, JSON.stringify(out, null, 1)); } catch {}
+  try { writeAtomic(LIMITS, JSON.stringify(out, null, 1)); } catch (e) { log(`limits: cannot save limits.json: ${e.message}`); }
   return out;
 };
 

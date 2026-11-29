@@ -1,9 +1,16 @@
+import json
 import os
+import stat
 import sys
+import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 import add_subscription as a
+import config
 
 # What `claude setup-token` writes to its terminal around the sign-in link, trimmed from real runs.
 CLI_2_1_330 = ("\x1b[38;5;246m(c to copy)\x1b[39m\r\r\n\r\r\n\x1b]8;id=1ubqwxv;https://claude.ai/oauth/authorize?Iy5ZvNcPbx9YPBx"
@@ -33,6 +40,106 @@ class SignInLink(unittest.TestCase):
 
     def test_no_link_in_output_gives_none(self):
         self.assertIsNone(link_from("Welcome to Claude Code\r\nOpening browser to sign in\r\n"))
+
+
+def feed(chunks, gap=0.8, close=False):
+    """A pipe that delivers the chunks one after another, like a terminal printing in pieces."""
+    r, w = os.pipe()
+
+    def run():
+        for c in chunks:
+            os.write(w, c.encode())
+            time.sleep(gap)
+        if close:
+            os.close(w)
+    threading.Thread(target=run, daemon=True).start()
+    return r
+
+
+FULL_TOKEN = "sk-ant-oat01-" + "A1b2C3d4" * 6
+
+
+class PartialOutput(unittest.TestCase):
+    def test_token_cut_off_by_a_read_boundary_is_not_returned_short(self):
+        r = feed([FULL_TOKEN[:45], FULL_TOKEN[45:] + "\r\n"])
+        token, _ = a.read_until(r, a.TOKEN, 5)
+        self.assertEqual(token, FULL_TOKEN)
+
+    def test_link_cut_off_by_a_read_boundary_is_not_returned_short(self):
+        link = "https://claude.ai/oauth/authorize?Iy5ZvNcPbx9YPBx"
+        r = feed([link[:40], link[40:] + "\r\n"])
+        url, _ = a.read_until(r, a.URL, 5)
+        self.assertEqual(url, link)
+
+    def test_unfinished_token_times_out_instead_of_being_returned(self):
+        r = feed([FULL_TOKEN[:45]], gap=3)
+        token, _ = a.read_until(r, a.TOKEN, 2)
+        self.assertIsNone(token)
+
+    def test_token_at_the_very_end_counts_once_the_terminal_closes(self):
+        r = feed([FULL_TOKEN], gap=0.2, close=True)
+        token, _ = a.read_until(r, a.TOKEN, 5)
+        self.assertEqual(token, FULL_TOKEN)
+
+
+class Names(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        for attr, val in (("HOME_DIR", self.dir), ("ACCOUNTS", os.path.join(self.dir, "accounts.json")),
+                          ("STATE", os.path.join(self.dir, "state"))):
+            p = mock.patch.object(config, attr, val)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(a, "LOG", os.path.join(self.dir, "state", "add_subscription.log"))
+        p.start()
+        self.addCleanup(p.stop)
+        self.cfg = {"accounts": {"default": {}, "cr": {"tokenKey": "CC_TOKEN_CR", "label": "CR"},
+                                  "pers": {"tokenKey": "CC_TOKEN_PERSONAL"}}}
+        with open(config.ACCOUNTS, "w") as f:
+            json.dump(self.cfg, f)
+        with open(os.path.join(self.dir, "tokens.env"), "w") as f:
+            f.write("CC_TOKEN_CR=old-cr-token\n")
+        self.tokens = os.path.join(self.dir, "tokens.env")
+
+    def test_a_taken_reserved_or_colliding_key_is_refused(self):
+        for name, key in (("Pers!", "pers"), ("CR!", "cr"), ("Default", "default"), ("auto", "auto")):
+            # a key that is free in tokens.env, so only the account/reserved check can refuse it
+            self.assertTrue(a.key_problem(name, key, self.cfg, f"CC_TOKEN_{key.upper()}X", []), name)
+        self.assertIsNone(a.key_problem("Work", "work", self.cfg, "CC_TOKEN_WORK", []))
+
+    def test_an_existing_token_line_is_not_overwritten(self):
+        self.assertTrue(a.key_problem("Orphan", "orphan", self.cfg, "CC_TOKEN_ORPHAN", ["CC_TOKEN_ORPHAN=x"]))
+
+    def test_a_non_latin_name_collides_on_the_generic_key_only_when_it_is_taken(self):
+        key = "sub"
+        self.assertIsNone(a.key_problem("Работа", key, self.cfg, "CC_TOKEN_SUB", []))
+        self.cfg["accounts"]["sub"] = {"tokenKey": "CC_TOKEN_SUB"}
+        self.assertTrue(a.key_problem("Другая", key, self.cfg, "CC_TOKEN_SUB", []))
+
+    def test_store_adds_the_account_and_token_and_keeps_the_others(self):
+        a.store(config.load(), "work", "Work", "Pro", "CC_TOKEN_WORK", FULL_TOKEN)
+        accounts = config.load()["accounts"]
+        self.assertEqual(accounts["work"]["tokenKey"], "CC_TOKEN_WORK")
+        self.assertEqual(accounts["cr"], self.cfg["accounts"]["cr"])
+        text = open(self.tokens).read()
+        self.assertIn(f"CC_TOKEN_WORK={FULL_TOKEN}", text)
+        self.assertIn("CC_TOKEN_CR=old-cr-token", text)
+        self.assertEqual(stat.S_IMODE(os.stat(self.tokens).st_mode), 0o600)
+        self.assertEqual([f for f in os.listdir(self.dir) if f.startswith(".")], [])
+
+    def test_store_refuses_a_duplicate_and_changes_nothing(self):
+        before = (open(self.tokens).read(), open(config.ACCOUNTS).read())
+        with self.assertRaises(ValueError):
+            a.store(config.load(), "cr", "CR", "Pro", "CC_TOKEN_CR", FULL_TOKEN)
+        self.assertEqual((open(self.tokens).read(), open(config.ACCOUNTS).read()), before)
+
+    def test_the_log_masks_the_pasted_code_and_the_token(self):
+        code = "ZQ9xv-ONE-TIME-CODE-4711#state77"
+        a.log(f"Paste code here> {code}\r\nOAuth error {FULL_TOKEN}", typed=[code])
+        text = open(a.LOG).read()
+        self.assertNotIn(code, text)
+        self.assertNotIn(FULL_TOKEN, text)
+        self.assertEqual(stat.S_IMODE(os.stat(a.LOG).st_mode), 0o600)
 
 
 if __name__ == "__main__":

@@ -120,18 +120,62 @@ fi
 if [ -z "${1:-}" ]; then
   echo "now: ${CC_ACCOUNT:-default}"; exit 0
 fi
+# The id becomes a file name under state/restart: nothing but what the app itself generates.
+[[ "$SID" =~ ^local_[0-9a-f-]+$ ]] || { echo "refusing: CLAUDE_CODE_HOST_SESSION_ID is not a session id" >&2; exit 1; }
 /usr/bin/python3 - "$HOME_DIR" "$SID" "$1" <<'EOF'
-import json, os, sys
+import json, os, sys, tempfile
 home, sid, name = sys.argv[1:]
-accounts = json.load(open(os.path.join(home, "accounts.json")))["accounts"]
+try:
+    cfg = json.load(open(os.path.join(home, "accounts.json"), encoding="utf-8"))
+    accounts = cfg["accounts"]
+except (OSError, UnicodeError, ValueError, KeyError, TypeError) as e:
+    sys.exit(f"cannot read accounts.json: {e}")
 if name not in accounts:
     sys.exit(f"unknown account {name}; known: {', '.join(accounts)}")
+
+def env_value(key):
+    f = cfg.get("envFile")
+    path = os.path.abspath(os.path.expanduser(f)) if f else os.path.join(home, "tokens.env")
+    try:
+        for line in open(path, encoding="utf-8"):
+            if line.startswith(key + "="):
+                return line[len(key) + 1:].strip().strip("'\"")
+    except (OSError, UnicodeError):
+        pass
+    return None
+
+# The desktop login has no token of its own here; every other account needs one, or the
+# session would silently stay on the desktop login.
+if name != "default":
+    key = accounts[name].get("tokenKey")
+    if not key or not env_value(key):
+        sys.exit(f"account {name} has no token in the token file; this session was not moved")
+
 p = os.path.join(home, "state/overrides.json")
 os.makedirs(os.path.join(home, "state/restart"), exist_ok=True)
-try: o = json.load(open(p))
-except Exception: o = {}
+mode = 0o600
+try:
+    with open(p, encoding="utf-8") as f:
+        o = json.load(f)
+    mode = os.stat(p).st_mode & 0o7777
+    if not isinstance(o, dict):
+        raise ValueError("top level is not an object")
+except FileNotFoundError:
+    o = {}
+except (OSError, UnicodeError, ValueError) as e:
+    # Rewriting it from {} would wipe every other session's choice.
+    sys.exit(f"cannot read {p}: {e}; left as it is, this session was not moved")
 o[sid] = name
-json.dump(o, open(p, "w"), indent=1)
+target = os.path.realpath(p)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".overrides.json.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(o, f, indent=1)
+    os.chmod(tmp, mode)
+    os.replace(tmp, target)
+except (OSError, UnicodeError) as e:
+    if os.path.exists(tmp): os.unlink(tmp)
+    sys.exit(f"cannot write {p}: {e}")
 open(os.path.join(home, "state/restart", sid), "w").close()
 print(f"this session -> {name} ({accounts[name].get('label', name)}); it restarts on it as soon as it is idle")
 EOF

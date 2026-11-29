@@ -76,28 +76,90 @@ def chrome_profiles():
 
 
 def read_until(fd, pattern, timeout, buf=""):
+    """Read until `pattern` matches a finished piece of output: a match that touches the end of
+    what has arrived may still be growing (a token or link cut off mid-way), so it counts only
+    once something follows it or the terminal has closed."""
     end = time.time() + timeout
-    while time.time() < end:
+    closed = False
+    while time.time() < end and not closed:
         if select.select([fd], [], [], 0.5)[0]:
             try:
-                buf += os.read(fd, 65536).decode("utf-8", "replace")
+                chunk = os.read(fd, 65536)
             except OSError:
-                break
-            # Colour codes out, line breaks to spaces (the terminal is wide enough not to wrap).
-            flat = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", buf).replace("\r", " ").replace("\n", " ")
-            m = pattern.search(flat)
-            if m:
-                return m.group(0), buf
+                chunk = b""
+            if not chunk:
+                closed = True
+            buf += chunk.decode("utf-8", "replace")
+        else:
+            continue
+        # Colour codes out, line breaks to spaces (the terminal is wide enough not to wrap).
+        flat = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", buf).replace("\r", " ").replace("\n", " ")
+        m = pattern.search(flat)
+        if m and (closed or m.end() < len(flat)):
+            return m.group(0), buf
     return None, buf
 
 
-def log(text):
-    """What setup-token printed, for a failed run: tokens masked, escape codes out."""
+def log(text, typed=()):
+    """What setup-token printed, for a failed run: tokens masked, escape codes out, and anything
+    the user typed (the one-time sign-in code, which the terminal echoes back) masked."""
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     clean = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)", "", text)
+    for t in typed:
+        if t:
+            clean = clean.replace(t, "<typed text masked>")
     clean = TOKEN.sub("sk-ant-oat01-<masked>", re.sub(r"(code_challenge|state)=[^&\s]+", r"\1=…", clean))
-    with open(LOG, "a") as fh:
+    fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a") as fh:
         fh.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')}\n{clean}\n")
+
+
+def reap(pid):
+    """End the setup-token child and collect it (no zombie)."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(20):
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                return
+            time.sleep(0.1)
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    except OSError:
+        pass
+
+
+def fail(text):
+    say(text)
+    return 1
+
+
+def key_problem(name, key, cfg, env_key, env_lines):
+    """Why this name cannot become a new account, or None. Nothing is ever overwritten."""
+    if key in ("default", "auto"):
+        return f"“{key}” is reserved. Pick another name."
+    if key in cfg.get("accounts", {}):
+        return (f"A subscription with the key “{key}” already exists. Pick a name that differs in letters "
+                "or digits (the key is the name in lowercase without spaces and symbols; a name with no "
+                "Latin letters needs a Latin one).")
+    taken = {a.get("tokenKey") for a in cfg.get("accounts", {}).values()}
+    if env_key in taken or any(l.startswith(env_key + "=") for l in env_lines):
+        return f"A token {env_key} already exists. Pick another name; nothing was changed."
+    return None
+
+
+def store(cfg, key, name, plan, env_key, token, env_file=None):
+    """Write the token, then the account; both atomically, neither over an existing entry."""
+    env_file = env_file or config.env_file(cfg)
+    old = open(env_file, encoding="utf-8").read().splitlines() if os.path.exists(env_file) else []
+    problem = key_problem(name, key, cfg, env_key, old)
+    if problem:
+        raise ValueError(problem)
+    config.write_atomic(env_file, "\n".join(old + [f"{env_key}={token}"]) + "\n", 0o600)
+    cfg["accounts"][key] = {
+        "label": name, "tokenKey": env_key, "plan": PLANS[plan][0], "proX": PLANS[plan][1],
+        "env": {"CLAUDE_CODE_SUBSCRIPTION_TYPE": "pro" if plan == "Pro" else "max"},
+    }
+    config.write_atomic(config.ACCOUNTS, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
 
 
 def main():
@@ -105,6 +167,17 @@ def main():
     if not name:
         return print("cancelled")
     key = re.sub(r"[^a-z0-9]+", "", name.lower()) or "sub"
+    env_key = f"CC_TOKEN_{key.upper()}"
+    try:
+        cfg = config.load()
+        env_file = config.env_file(cfg)
+        old = open(env_file, encoding="utf-8").read().splitlines() if os.path.exists(env_file) else []
+    except (OSError, ValueError, AttributeError) as e:
+        return fail(f"Couldn't read accounts.json or the token file ({e}). Nothing was changed.")
+    # Before the sign-in, so nobody walks through it for a name that cannot be used.
+    problem = key_problem(name, key, cfg, env_key, old)
+    if problem:
+        return fail(problem + " Nothing was changed.")
     plan = choose("Which plan is it?", list(PLANS))
     if not plan:
         return print("cancelled")
@@ -116,19 +189,23 @@ def main():
 
     claude = claude_binary()
     if not claude:
-        return say("Couldn't find the Claude Code binary of the desktop app.")
+        return fail("Couldn't find the Claude Code binary of the desktop app.")
     pid, fd = pty.fork()
     if pid == 0:
-        os.environ.update(BROWSER="/usr/bin/true", COLUMNS="1000", LINES="50", TERM="xterm-256color")
-        os.execv(claude, [claude, "setup-token"])
+        try:
+            os.environ.update(BROWSER="/usr/bin/true", COLUMNS="1000", LINES="50", TERM="xterm-256color")
+            os.execv(claude, [claude, "setup-token"])
+        finally:
+            os._exit(127)  # exec failed: never run the parent's code in the child
     # A wide terminal, so the 100-character token is printed on one line, not wrapped.
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 1000, 0, 0))
+    code = ""
     try:
         url, buf = read_until(fd, URL, 40)
         if not url:
             log(buf)
-            return say("Claude Code did not give a sign-in link. Nothing was changed. What it printed is in "
-                       f"{LOG}.")
+            return fail("Claude Code did not give a sign-in link. Nothing was changed. What it printed is in "
+                        f"{LOG}.")
         if where in profiles:
             subprocess.run(["/usr/bin/open", "-na", "Google Chrome", "--args",
                             f"--profile-directory={profiles[where]}", "--new-window", url])
@@ -152,36 +229,23 @@ def main():
         os.write(fd, b"\r")
         token, out = read_until(fd, TOKEN, 90)
         if not token:
-            log(buf + out)
+            log(buf + out, typed=[code, code.strip()])
             if "OAuth error" in out:
-                return say("Claude did not accept that code (it works once and only for the sign-in "
-                           "that was just opened). Nothing was changed; try Add subscription again.")
-            return say("No token came back. Nothing was changed. What Claude Code printed is in "
-                       f"{LOG} (the token, if any, masked).")
+                return fail("Claude did not accept that code (it works once and only for the sign-in "
+                            "that was just opened). Nothing was changed; try Add subscription again.")
+            return fail("No token came back. Nothing was changed. What Claude Code printed is in "
+                        f"{LOG} (the token, if any, masked).")
     finally:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
+        reap(pid)
 
-    env_key = f"CC_TOKEN_{key.upper()}"
-    env_file = config.env_file()
-    old = open(env_file).read().splitlines() if os.path.exists(env_file) else []
-    lines = [l for l in old if not l.startswith(env_key + "=")] + [f"{env_key}={token}"]
-    fd_ = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd_, "w") as fh:
-        fh.write("\n".join(lines) + "\n")
-
-    cfg = config.load()
-    cfg["accounts"][key] = {
-        "label": name, "tokenKey": env_key, "plan": PLANS[plan][0], "proX": PLANS[plan][1],
-        "env": {"CLAUDE_CODE_SUBSCRIPTION_TYPE": "pro" if plan == "Pro" else "max"},
-    }
-    with open(config.ACCOUNTS, "w") as fh:
-        json.dump(cfg, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
+    try:
+        # Read again: the files may have changed while the sign-in took its time.
+        store(config.load(), key, name, plan, env_key, token)
+    except (OSError, ValueError, AttributeError) as e:
+        return fail(f"Couldn't save the subscription: {e}")
     print(f"added {key}")
     say(f"«{name}» added. It shows in the Subscriptions pane in about 20 seconds.")
+    return 0
 
 
 if __name__ == "__main__":

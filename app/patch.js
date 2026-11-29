@@ -9,10 +9,43 @@ const os = require("os");
 const path = require("path");
 const { execFileSync } = require("child_process");
 
+// Everything that runs inside the patched app is copied into its app.asar (the repo folder is
+// writable by any process of the user, the signed bundle is not). build.sh's stamp covers these too.
+const BUNDLED = ["hook.js", "logic.js", "idle.js"];
+const BUNDLE_DIR = "cc-accounts";
+
+// Hash of everything that decides what a build looks like: this patcher and the bundled files.
+function stampOf(dir) {
+  const h = crypto.createHash("sha256");
+  for (const f of ["patch.js", ...BUNDLED]) h.update(f).update("\0").update(fs.readFileSync(path.join(dir, f))).update("\0");
+  return h.digest("hex").slice(0, 16);
+}
+
+// The only file of `files` that satisfies `test`; none or several is a failed build, not a guess.
+function pickOne(files, test, what) {
+  const hits = files.filter(test);
+  if (hits.length !== 1) throw new Error(`${what}: expected 1 chunk, got ${hits.length}`);
+  return hits[0];
+}
+
+// The hook is a thing the user relies on: when it cannot load, say so (hook.log + one dialog) instead of
+// letting every session quietly run on the desktop login.
+function hookLoader(appDir) {
+  return `try{globalThis.__ccAppDir=${JSON.stringify(appDir)};require(require("path").join(__dirname,${JSON.stringify(BUNDLE_DIR + "/hook.js")}))}catch(e){` +
+    `let m="Claude Accounts: the hook did not load, so every session runs on the desktop login. "+(e&&e.message);console.error(m,e);` +
+    `try{let f=require("fs"),h=process.env.CLAUDE_ACCOUNTS_HOME||require("path").join(require("os").homedir(),".claude-accounts");f.mkdirSync(h+"/state",{recursive:true});f.appendFileSync(h+"/state/hook.log",new Date().toISOString()+" HOOK FAILED TO LOAD: "+(e&&e.stack)+"\\n")}catch(w){console.error("hook.log",w)}` +
+    `try{let E=require("electron");E.app.whenReady().then(()=>E.dialog.showErrorBox("Claude Accounts",m))}catch(w){console.error("hook dialog",w)}}`;
+}
+
+if (require.main !== module) {
+  module.exports = { stampOf, pickOne, BUNDLED, hookLoader };
+  return;
+}
+if (process.argv[2] === "--stamp") { console.log(stampOf(__dirname)); process.exit(0); }
+
 const app = process.argv[2];
 const res = path.join(app, "Contents/Resources");
 const archive = path.join(res, "app.asar");
-const HOOK = path.join(__dirname, "hook.js");
 
 function once(src, re, replace, what) {
   const hits = src.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g"));
@@ -21,6 +54,8 @@ function once(src, re, replace, what) {
 }
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "ccacct-"));
+const fail = (e) => { fs.rmSync(work, { recursive: true, force: true }); console.error(e && e.message); process.exit(1); };
+try {
 const dir = path.join(work, "app");
 asar.extractAll(archive, dir);
 const build = path.join(dir, ".vite/build");
@@ -28,13 +63,15 @@ const build = path.join(dir, ".vite/build");
 // 1. Load the hook first thing in the main process.
 const pre = path.join(build, "index.pre.js");
 let s = fs.readFileSync(pre, "utf8");
-s = once(s, /^"use strict";/, `"use strict";try{require(${JSON.stringify(HOOK)})}catch(e){console.error("cc-accounts hook",e)}`, "hook load");
+s = once(s, /^"use strict";/, () => `"use strict";${hookLoader(__dirname)}`, "hook load");
 fs.writeFileSync(pre, s);
+fs.mkdirSync(path.join(build, BUNDLE_DIR));
+for (const f of BUNDLED) fs.copyFileSync(path.join(__dirname, f), path.join(build, BUNDLE_DIR, f));
 
 // 2. Session spawn: pick the account, and keep the desktop's own token out.
 const chunks = fs.readdirSync(build).filter((f) => f.endsWith(".js")).map((f) => path.join(build, f));
-const spawnFile = chunks.find((f) => fs.readFileSync(f, "utf8").includes("this.deps.buildSessionEnv("));
-if (!spawnFile) throw new Error("spawn chunk not found");
+const read = (f) => fs.readFileSync(f, "utf8");
+const spawnFile = pickOne(chunks, (f) => read(f).includes("this.deps.buildSessionEnv("), "spawn chunk");
 s = fs.readFileSync(spawnFile, "utf8");
 const envM = s.match(/\{env:([\w$]+),secrets:[\w$]+[^}]*\}[^;]*?=await Promise\.all\(\[[^;]*?this\.deps\.buildSessionEnv\(([\w$]+),/);
 if (!envM) throw new Error("env/session names not found");
@@ -59,28 +96,25 @@ s = once(s, /getStorageDir\(\)\{return!this\.currentAccountId\|\|!this\.currentO
 // The app's own quiet restart of a session's process (used to apply a new output style:
 // waits until the session is idle, keeps typed input, no "interrupted" notice). Exposed so a
 // switch of subscription restarts the session onto it (hook.js restartPending).
-const mgrFile = chunks.find((f) => /refreshOutputStyles:\(\.\.\.([\w$]+)\)=>this\.refreshOutputStyles\(\.\.\.\1\)/.test(f === spawnFile ? s : fs.readFileSync(f, "utf8")));
-if (!mgrFile) throw new Error("session manager chunk not found");
+const mgrFile = pickOne(chunks, (f) => /refreshOutputStyles:\(\.\.\.([\w$]+)\)=>this\.refreshOutputStyles\(\.\.\.\1\)/.test(f === spawnFile ? s : read(f)), "session manager chunk");
 let m = mgrFile === spawnFile ? s : fs.readFileSync(mgrFile, "utf8");
 m = once(m, /refreshOutputStyles:\(\.\.\.([\w$]+)\)=>this\.refreshOutputStyles\(\.\.\.\1\)/,
-  "refreshOutputStyles:(globalThis.__ccRestart=(sid)=>this.refreshOutputStyles(sid),(...$1)=>this.refreshOutputStyles(...$1))", "quiet restart");
+  // __ccRestartWhy: refreshOutputStyles answers false for several reasons; this names the first that applies (for the hook's log).
+  `refreshOutputStyles:(globalThis.__ccRestart=(sid)=>this.refreshOutputStyles(sid),globalThis.__ccRestartWhy=(sid)=>{let n=this.sessions.get(sid);return!n?"gone":n.isArchived?"archived":n.sshConfig||n.backend?.kind!=="local"?"not a local session":n.remoteControlEnabled?"remote control on":n.isRunning||n.pendingCycle?"busy":"blocked (input pending, unsaved work or another restart)"},(...$1)=>this.refreshOutputStyles(...$1))`, "quiet restart");
 if (mgrFile === spawnFile) s = m; else fs.writeFileSync(mgrFile, m);
 fs.writeFileSync(spawnFile, s);
 
 // 2b. Pause idle normal sessions after 30 minutes (the server flag says never), except with Remote Control on.
-const idleFile = chunks.find((f) => /unattended:[^{}]*?\([\w$]+,[\w$]+\.held\)[^{}]*?unused:/.test(fs.readFileSync(f, "utf8")));
-if (!idleFile) throw new Error("idle timeout chunk not found");
+const idleFile = pickOne(chunks, (f) => /unattended:[^{}]*?\([\w$]+,[\w$]+\.held\)[^{}]*?unused:/.test(read(f)), "idle timeout chunk");
 fs.writeFileSync(idleFile, patchIdle(fs.readFileSync(idleFile, "utf8"), once));
 
 // 2c. Remote Control switched on later takes the idle timer off the session; switched off arms it again.
-const rcFile = chunks.find((f) => /emitSessionUpdated\([\w$]+\)\{this\.sessionUpdates\.announce\(/.test(fs.readFileSync(f, "utf8")));
-if (!rcFile) throw new Error("session update chunk not found");
+const rcFile = pickOne(chunks, (f) => /emitSessionUpdated\([\w$]+\)\{this\.sessionUpdates\.announce\(/.test(read(f)), "session update chunk");
 fs.writeFileSync(rcFile, patchIdleRemoteChange(fs.readFileSync(rcFile, "utf8"), once));
 
 // 3. This copy must never update itself (an update would drop the patch);
 //    build.sh rebuilds it from the official /Applications/Claude.app instead.
-const updFile = chunks.find((f) => /installed:[\w$]+\(\),disabledByPolicy:/.test(fs.readFileSync(f, "utf8")));
-if (!updFile) throw new Error("updater chunk not found");
+const updFile = pickOne(chunks, (f) => /installed:[\w$]+\(\),disabledByPolicy:/.test(read(f)), "updater chunk");
 s = fs.readFileSync(updFile, "utf8");
 const INSTALLED = s.match(/installed:([\w$]+)\(\),disabledByPolicy:/)[1];
 s = once(s, new RegExp(`function ${INSTALLED.replace(/\$/g, "\\$")}\\(\\)\\{`), () => `function ${INSTALLED}(){return!1;`, "updater off");
@@ -107,7 +141,8 @@ asar.createPackageWithOptions(dir, out, { unpack: `{${patterns.join(",")}}` }).t
   execFileSync("/usr/libexec/PlistBuddy", ["-c", `Set :ElectronAsarIntegrity:Resources/app.asar:hash ${hash}`, path.join(app, "Contents/Info.plist")]);
   fs.rmSync(work, { recursive: true, force: true });
   console.log(`patched: ${path.basename(spawnFile)} (env=${ENV} sid=${SID} cwd=${CWD}), updater ${INSTALLED}()`);
-}).catch((e) => { console.error(e.message); process.exit(1); });
+}).catch(fail);
+} catch (e) { fail(e); }
 
 function listUnpacked(root) {
   const outList = [];

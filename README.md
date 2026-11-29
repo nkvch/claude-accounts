@@ -127,13 +127,20 @@ One line each; the detail stays in the chat.
 ## How it works
 
 `app/patch.js` edits a copy of Claude Desktop's `app.asar` in four places, each matched exactly
-once or the build fails and touches nothing: it loads `app/hook.js` at startup, lets the hook
+once (and in exactly one file) or the build fails and touches nothing: it loads the hook at startup, lets the hook
 choose the token when a Code session's process is spawned (and keeps the desktop's own token out
-of it), exposes the app's quiet session restart, and turns the copy's self-updater off. The copy is
-re-signed ad hoc, unless a code-signing identity named "Claude Accounts Local Signing" is in the
+of it), exposes the app's quiet session restart, and turns the copy's self-updater off. `hook.js`,
+`logic.js` and `idle.js` are copied into the copy's `app.asar` at build time and run from there, so the
+repo folder is not read while the app runs; changing any of them (or `patch.js`) needs a rebuild, which
+the launcher does by itself on the next start (`CLAUDE_ACCOUNTS_DST=/some/test.app ./app/build.sh --force`
+builds somewhere else without touching the live copy). If the hook cannot load, the app still starts but
+says so: a line in `state/hook.log` and an error dialog. The copy is signed with the hardened runtime like the
+official app (so `DYLD_INSERT_LIBRARIES` does not work against it), with the official entitlements minus
+the ones tied to Anthropic's team, and with `disable-library-validation` (a locally signed copy has no team id to
+validate against). It is re-signed ad hoc, unless a code-signing identity named "Claude Accounts Local Signing" is in the
 login keychain: then it is signed with that one, and the Keychain's "Always Allow" for "Claude Safe
 Storage" survives a rebuild instead of asking again after every Claude update. A self-signed
-certificate with the code-signing extended key usage is enough; it does not need to be trusted. `app/logic.js` holds the choosing logic and is reloaded on every call. Usage
+certificate with the code-signing extended key usage is enough; it does not need to be trusted. `app/logic.js` holds the choosing logic. Usage
 numbers come from the rate-limit headers of a 1-token request per subscription, every 10 minutes, made by the app itself and written to `state/limits.json`; each chat's pane reads that one file (re-read every 20 s), so all chats show the same numbers.
 
 Not covered: claude.ai chats, the app's own usage ring (it shows the desktop login), SSH and cloud

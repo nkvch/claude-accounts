@@ -1,22 +1,20 @@
 // Loaded into Claude Desktop's main process by the patched copy of Claude.app.
-// Thin and stable on purpose: the choosing logic is in logic.js, loaded afresh on every
-// call, so changing it needs no Claude restart. State that must outlive a reload is here.
+// Thin on purpose: the choosing logic is in logic.js. patch.js copies hook.js, logic.js and idle.js into
+// the app's own app.asar, so what runs here is what was built (a change needs a rebuild, which the
+// launcher does); nothing is read from the repo folder at run time.
 // The user's accounts, tokens and state live in HOME (~/.claude-accounts), never in the code.
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
 
-const DIR = __dirname;
 const HOME = process.env.CLAUDE_ACCOUNTS_HOME || path.join(os.homedir(), ".claude-accounts");
-const LOGIC = path.join(DIR, "logic.js");
 const RESTART = path.join(HOME, "state/restart"); // one empty file per session to restart
 const state = { chosen: new Map(), desktopToken: undefined }; // chosen: session id -> account
 const REFRESH_MS = 10 * 60 * 1000;
 const RESTART_GIVE_UP_MS = 30 * 60 * 1000;
 
 function logic() {
-  delete require.cache[require.resolve(LOGIC)];
-  return require(LOGIC);
+  return require("./logic.js");
 }
 
 function log(msg) {
@@ -30,10 +28,14 @@ let refreshing, lastRefresh = 0, refreshAgain = false;
 function refresh() {
   if (refreshing) { refreshAgain = true; return; }
   lastRefresh = Date.now();
-  refreshing = logic().refreshLimits(state).catch((e) => log(`limits: ${e.message}`)).finally(() => {
-    refreshing = undefined;
-    if (refreshAgain) { refreshAgain = false; refresh(); }
-  });
+  try {
+    refreshing = logic().refreshLimits(state).catch((e) => log(`limits: ${e.message}`)).finally(() => {
+      refreshing = undefined;
+      if (refreshAgain) { refreshAgain = false; refresh(); }
+    });
+  } catch (e) {
+    log(`limits: ${e && e.stack}`);
+  }
 }
 
 // A subscription added (or removed) in accounts.json gets its numbers at once, not at the next 10-minute round.
@@ -53,6 +55,8 @@ globalThis.__ccAcct = (sessionId, cwd, env) => {
   } catch (e) {
     log(`error ${sessionId}: ${e && e.stack}`);
   }
+  // logic.js runs from inside the app's archive here; the session's tools (`acct`, the plugin) need the repo's app/ folder.
+  if (globalThis.__ccAppDir) env.CLAUDE_ACCOUNTS_APP = globalThis.__ccAppDir;
   if (Date.now() - lastRefresh > REFRESH_MS) refresh();
 };
 
@@ -75,59 +79,113 @@ globalThis.__ccDesktopToken = (token) => {
 
 // ["<accountDir>", "<orgDir>"] of the shared Code session folder, or undefined
 // to keep the desktop's per-login folder.
+let lastStoreError;
 globalThis.__ccStore = () => {
-  try { return JSON.parse(fs.readFileSync(path.join(HOME, "accounts.json"), "utf8")).sessionStore?.split("/"); } catch { return undefined; }
+  let raw;
+  try { raw = fs.readFileSync(ACCOUNTS, "utf8"); } catch (e) {
+    if (e.code !== "ENOENT") logStoreError(`cannot read accounts.json: ${e.message}`);
+    return undefined;
+  }
+  try {
+    const store = JSON.parse(raw).sessionStore;
+    if (store === undefined) return undefined;
+    if (typeof store !== "string") throw new Error("sessionStore is not a string");
+    return store.split("/");
+  } catch (e) {
+    logStoreError(`accounts.json sessionStore unusable, sessions use the desktop's per-login folder: ${e.message}`);
+    return undefined;
+  }
 };
+function logStoreError(msg) {
+  if (msg === lastStoreError) return; // asked on every getStorageDir: say it once per distinct problem
+  lastStoreError = msg;
+  log(`store: ${msg}`);
+}
 
 // A switch of subscription (`acct`, the pane's "Move chat here") leaves a request file; the
 // session's process is restarted the app's own quiet way (__ccRestart, captured by the patch:
 // the path it uses to apply a new output style), which waits until the session is idle and
 // keeps what was typed. The new process starts on the new subscription.
+// __ccRestart only answers true/false; __ccRestartWhy (same patch) says why it was false.
+const retry = new Map(); // session id -> { fails, until }: respawn that throws is not retried every second
+const RETRY_BASE_MS = 5000;
+const RETRY_MAX_MS = 10 * 60 * 1000;
+let restarting = false;
 async function restartPending() {
-  let files = [];
-  try { files = fs.readdirSync(RESTART); } catch { return; }
-  for (const sid of files) {
-    const file = path.join(RESTART, sid);
-    try {
-      if (!globalThis.__ccRestart) return;
-      const age = Date.now() - fs.statSync(file).mtimeMs;
-      if (await globalThis.__ccRestart(sid)) {
-        fs.rmSync(file, { force: true });
-        log(`${sid} restarted onto its new subscription`);
-      } else if (age > RESTART_GIVE_UP_MS) {
-        fs.rmSync(file, { force: true });
-        log(`${sid} restart given up: busy for ${Math.round(age / 60000)} min; the next app start applies it`);
+  if (restarting) return;
+  restarting = true;
+  try {
+    let files = [];
+    try { files = fs.readdirSync(RESTART); } catch { return; }
+    for (const sid of files) {
+      const file = path.join(RESTART, sid);
+      try {
+        if (!globalThis.__ccRestart) return;
+        const wait = retry.get(sid);
+        if (wait && Date.now() < wait.until) continue;
+        const age = Date.now() - fs.statSync(file).mtimeMs;
+        let done;
+        try {
+          done = await globalThis.__ccRestart(sid);
+        } catch (e) {
+          const fails = (wait ? wait.fails : 0) + 1;
+          const delay = Math.min(RETRY_BASE_MS * 2 ** (fails - 1), RETRY_MAX_MS);
+          retry.set(sid, { fails, until: Date.now() + delay });
+          log(`restart ${sid}: respawn failed (${fails}x), next try in ${Math.round(delay / 1000)} s: ${e && e.message}`);
+          continue;
+        }
+        if (done) {
+          retry.delete(sid);
+          fs.rmSync(file, { force: true });
+          log(`${sid} restarted onto its new subscription`);
+        } else if (age > RESTART_GIVE_UP_MS) {
+          retry.delete(sid);
+          fs.rmSync(file, { force: true });
+          let why = "unknown";
+          try { why = globalThis.__ccRestartWhy?.(sid) ?? why; } catch (e) { why = `unknown (${e.message})`; }
+          log(`${sid} restart given up after ${Math.round(age / 60000)} min, reason: ${why}; the next app start applies it`);
+        }
+      } catch (e) {
+        log(`restart ${sid}: ${e.message}`);
       }
-    } catch (e) {
-      log(`restart ${sid}: ${e.message}`);
     }
+  } finally {
+    restarting = false;
   }
 }
 
-setTimeout(refresh, 5000);
-setInterval(refresh, REFRESH_MS).unref?.();
-setInterval(() => void restartPending(), 1000).unref?.();
-setInterval(watchAccounts, 1000).unref?.();
+// Timers and probes belong to Electron's main process only. This file can also be loaded by a
+// plain node process (hook.log once showed "Cannot find module 'electron'" followed by "hook loaded").
+function start() {
+  setTimeout(refresh, 5000);
+  setInterval(refresh, REFRESH_MS).unref?.();
+  setInterval(() => restartPending().catch((e) => log(`restart: ${e && e.stack}`)), 1000).unref?.();
+  setInterval(watchAccounts, 1000).unref?.();
 
-// Optional page tweaks of the user's own: HOME/inject.js runs in every page of the app on
-// load and again whenever the file is saved.
-try {
-  const { app, webContents } = require("electron");
-  const INJECT = path.join(HOME, "inject.js");
-  const inject = (wc) => {
-    if (!fs.existsSync(INJECT)) return;
-    try { wc.executeJavaScript(fs.readFileSync(INJECT, "utf8")).catch((e) => log(`inject: ${e.message}`)); } catch (e) { log(`inject: ${e.message}`); }
-  };
-  app.on("web-contents-created", (_, wc) => wc.on("dom-ready", () => inject(wc)));
-  let pending;
-  fs.mkdirSync(HOME, { recursive: true });
-  fs.watch(HOME, (_, name) => {
-    if (name !== "inject.js") return;
-    clearTimeout(pending);
-    pending = setTimeout(() => webContents.getAllWebContents().forEach(inject), 200);
-  });
-} catch (e) {
-  log(`ui inject setup: ${e.message}`);
+  // Optional page tweaks of the user's own: HOME/inject.js runs in every page of the app on
+  // load and again whenever the file is saved.
+  try {
+    const { app, webContents } = require("electron");
+    const INJECT = path.join(HOME, "inject.js");
+    const inject = (wc) => {
+      if (!fs.existsSync(INJECT)) return;
+      try { wc.executeJavaScript(fs.readFileSync(INJECT, "utf8")).catch((e) => log(`inject: ${e.message}`)); } catch (e) { log(`inject: ${e.message}`); }
+    };
+    app.on("web-contents-created", (_, wc) => wc.on("dom-ready", () => inject(wc)));
+    let pending;
+    fs.mkdirSync(HOME, { recursive: true });
+    fs.watch(HOME, (_, name) => {
+      if (name !== "inject.js") return;
+      clearTimeout(pending);
+      pending = setTimeout(() => webContents.getAllWebContents().forEach(inject), 200);
+    });
+  } catch (e) {
+    log(`ui inject setup: ${e.message}`);
+  }
+  log("hook loaded");
 }
 
-log("hook loaded");
+exports.restartPending = restartPending;
+
+if (process.type === "browser") start();
+else log(`hook not started: process.type is ${process.type}, not the Electron main process`);

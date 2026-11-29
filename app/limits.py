@@ -1,7 +1,8 @@
 """Print the 5h / 7d usage of every token account in accounts.json as JSON.
 
 One 1-token Haiku request per account; the numbers come from the response's
-rate-limit headers. Tokens are read from the config's dotenv file and never printed.
+rate-limit headers. Tokens are read from the config's dotenv file (accounts.json `envFile`) and never printed. Tokens kept in
+tokens.enc cannot be read here (only the app can); for those the app's own numbers from state/limits.json are used.
 """
 import json
 import os
@@ -15,6 +16,8 @@ ENV_FILE = config.env_file()
 
 
 def env_value(key):
+    if not ENV_FILE:
+        return None
     try:
         for line in open(ENV_FILE):
             if line.startswith(key + "="):
@@ -68,7 +71,7 @@ for name, acct in accounts.items():
     token = env_value(acct["tokenKey"]) if acct.get("tokenKey") else None
     if token:
         out[name] = {"label": acct.get("label", name), **probe(token)}
-# The desktop login has no token here: the app's hook probes it with the desktop's own token
+# The desktop login has no token here, and tokens.enc is the app's alone: the app's hook probes them all
 # (logic.js refreshLimits, every 10 minutes); take its numbers while they are fresh.
 LIMITS = os.path.join(config.STATE, "limits.json")
 def read_limits():
@@ -80,8 +83,12 @@ def read_limits():
     return data if isinstance(data, dict) else {}
 
 
-desktop = read_limits().get("default")
 # An entry with `error` is a failed probe that only keeps the last good numbers for display (logic.js).
-if "default" in accounts and isinstance(desktop, dict) and not desktop.get("error") and desktop.get("seven") is not None and time.time() * 1000 - desktop.get("at", 0) < 30 * 60 * 1000:
-    out["default"] = {"label": accounts["default"].get("label", "Desktop login"), **{k: desktop.get(k) for k in ("five", "seven", "fiveReset", "sevenReset")}}
+limits = read_limits()
+for name, acct in accounts.items():
+    if name in out or not (name == "default" or acct.get("tokenKey")):
+        continue
+    entry = limits.get(name)
+    if isinstance(entry, dict) and not entry.get("error") and entry.get("seven") is not None and time.time() * 1000 - entry.get("at", 0) < 30 * 60 * 1000:
+        out[name] = {"label": acct.get("label", "Desktop login" if name == "default" else name), **{k: entry.get(k) for k in ("five", "seven", "fiveReset", "sevenReset")}}
 print(json.dumps(out))

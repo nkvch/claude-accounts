@@ -1,7 +1,9 @@
 """Where the user's accounts, tokens and state live: ~/.claude-accounts, or $CLAUDE_ACCOUNTS_HOME.
 
-accounts.json there lists the subscriptions; tokens sit in a dotenv file (accounts.json
-`envFile`, default tokens.env next to it); state/ holds logs, overrides and the last limits.
+accounts.json there lists the subscriptions; tokens sit in tokens.enc, encrypted by the app (only its
+main process can read them; here only the key names are visible), or in the dotenv file that accounts.json
+`envFile` names; state/ holds logs, overrides, the last limits and incoming/ (new tokens on their way
+into tokens.enc).
 """
 import json
 import os
@@ -17,8 +19,47 @@ def load():
 
 
 def env_file(cfg=None):
+    """The dotenv file of a setup that names one in accounts.json `envFile`, else None."""
     f = (cfg or load()).get("envFile")
-    return os.path.abspath(os.path.expanduser(f)) if f else os.path.join(HOME_DIR, "tokens.env")
+    return os.path.abspath(os.path.expanduser(f)) if f else None
+
+
+def incoming_dir():
+    return os.path.join(STATE, "incoming")
+
+
+def _dotenv_keys(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return {line.split("=", 1)[0] for line in f if "=" in line}
+    except OSError:
+        return set()
+
+
+def enc_keys():
+    """Key names in tokens.enc (the values are ciphertext only the app can open)."""
+    try:
+        with open(os.path.join(HOME_DIR, "tokens.enc"), encoding="utf-8") as f:
+            enc = json.load(f)
+    except FileNotFoundError:
+        return set()
+    if not isinstance(enc, dict):
+        raise ValueError("tokens.enc is not a JSON object")
+    return set(enc)
+
+
+def token_keys(cfg):
+    """Names (never values) of the tokens that exist or are about to: the envFile's keys, or the keys of
+    tokens.enc, tokens.env (not yet migrated) and the drop files waiting in state/incoming."""
+    dotenv = env_file(cfg)
+    if dotenv:
+        return _dotenv_keys(dotenv)
+    keys = _dotenv_keys(os.path.join(HOME_DIR, "tokens.env")) | enc_keys()
+    try:
+        keys |= {n for n in os.listdir(incoming_dir()) if not n.startswith(".")}
+    except OSError:
+        pass
+    return keys
 
 
 def write_atomic(path, text, mode=None):

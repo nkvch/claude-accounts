@@ -77,17 +77,46 @@ function config() {
   return { accounts: {}, rules: [] };
 }
 
-// Tokens sit in a dotenv file: accounts.json `envFile`, or HOME/tokens.env.
+// Tokens sit in HOME/tokens.enc, encrypted by the main process (hook.js, Electron's safeStorage):
+// only the app can read them. A setup that names an `envFile` in accounts.json keeps its own dotenv file.
 function envFile() {
   const f = config().envFile;
-  return f ? path.resolve(f.replace(/^~/, os.homedir())) : path.join(HOME, "tokens.env");
+  return f ? path.resolve(f.replace(/^~/, os.homedir())) : undefined;
+}
+
+function dotenvValue(file, key) {
+  try {
+    const line = fs.readFileSync(file, "utf8").split("\n").find((l) => l.startsWith(key + "="));
+    return line ? line.slice(key.length + 1).trim().replace(/^["']|["']$/g, "") : undefined;
+  } catch { return undefined; }
+}
+
+// A token that cannot be read is undefined (the session then goes where a session without a token
+// goes), and said once per distinct problem; never a fall back to a plain file.
+const told = new Set();
+function tokenProblem(msg) {
+  if (told.has(msg)) return;
+  told.add(msg);
+  log(`TOKEN NOT READABLE: ${msg}`);
 }
 
 function envValue(key) {
+  const file = envFile();
+  if (file) return dotenvValue(file, key);
+  const r = readObject(path.join(HOME, "tokens.enc"));
+  if (r.missing) return undefined;
+  if (r.broken) { tokenProblem(`tokens.enc is unreadable (${r.broken})`); return undefined; }
+  const cipher = r.value[key];
+  if (typeof cipher !== "string") return undefined;
+  if (typeof globalThis.__ccDecrypt !== "function") { tokenProblem("no decryption here (not the app's main process)"); return undefined; }
   try {
-    const line = fs.readFileSync(envFile(), "utf8").split("\n").find((l) => l.startsWith(key + "="));
-    return line ? line.slice(key.length + 1).trim().replace(/^["']|["']$/g, "") : undefined;
-  } catch { return undefined; }
+    const token = globalThis.__ccDecrypt(cipher) || undefined;
+    if (token) told.clear(); // it works again: a later failure is news
+    return token;
+  } catch (e) {
+    tokenProblem(`${key} cannot be decrypted: ${e.message}`);
+    return undefined;
+  }
 }
 
 function record(cfg, sessionId) {
@@ -276,5 +305,7 @@ exports.refreshLimits = async (state) => {
 };
 
 exports.log = log;
+exports.readObject = readObject;
+exports.writeAtomic = writeAtomic;
 exports.best = best;
 exports.config = config;

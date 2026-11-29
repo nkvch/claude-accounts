@@ -1,11 +1,12 @@
 // Loaded into Claude Desktop's main process by the patched copy of Claude.app.
-// Thin on purpose: the choosing logic is in logic.js. patch.js copies hook.js, logic.js and idle.js into
+// Thin on purpose: the choosing logic is in logic.js. patch.js copies hook.js, logic.js, idle.js and tokens.js into
 // the app's own app.asar, so what runs here is what was built (a change needs a rebuild, which the
 // launcher does); nothing is read from the repo folder at run time.
 // The user's accounts, tokens and state live in HOME (~/.claude-accounts), never in the code.
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const tokens = require("./tokens.js");
 
 const HOME = process.env.CLAUDE_ACCOUNTS_HOME || path.join(os.homedir(), ".claude-accounts");
 const RESTART = path.join(HOME, "state/restart"); // one empty file per session to restart
@@ -23,6 +24,42 @@ function log(msg) {
     fs.appendFileSync(path.join(HOME, "state/hook.log"), `${new Date().toISOString()} ${msg}\n`);
   } catch {}
 }
+
+// Tokens are encrypted with Electron's safeStorage (the app's own "Claude Safe Storage" Keychain item), so only
+// this process can read them. Where that does not work it is said loudly (hook.log + one dialog); a token is
+// never read from a plain file instead.
+let dialogShown = false;
+const toldUnusable = new Set();
+function tokensUnusable(why) {
+  if (!toldUnusable.has(why)) { toldUnusable.add(why); log(`TOKENS UNUSABLE: ${why}; sessions that need a subscription token run on the desktop login`); }
+  if (dialogShown) return;
+  dialogShown = true;
+  try {
+    const { app, dialog } = require("electron");
+    app.whenReady().then(() => dialog.showMessageBox({
+      type: "error", message: "Claude Accounts cannot read its tokens",
+      detail: `${why}\n\nSessions that need a subscription token run on the desktop login until this is fixed. Details: ${path.join(HOME, "state/hook.log")}`,
+    })).catch((e) => log(`dialog: ${e.message}`));
+  } catch (e) { log(`dialog: ${e.message}`); }
+}
+
+function getCrypt() {
+  try {
+    const { app, safeStorage } = require("electron");
+    if (!app.isReady()) throw new Error("the app is not ready yet");
+    if (!safeStorage.isEncryptionAvailable()) throw new Error("safeStorage is not available (the Keychain item \"Claude Safe Storage\" cannot be used)");
+    return {
+      encrypt: (text) => safeStorage.encryptString(text).toString("base64"),
+      decrypt: (b64) => safeStorage.decryptString(Buffer.from(b64, "base64")),
+    };
+  } catch (e) {
+    tokensUnusable(e.message);
+    throw e;
+  }
+}
+
+// For logic.js: plain token out of a tokens.enc entry. Throws when it cannot.
+globalThis.__ccDecrypt = (b64) => getCrypt().decrypt(b64);
 
 let refreshing, lastRefresh = 0, refreshAgain = false;
 function refresh() {
@@ -181,6 +218,15 @@ function start() {
     });
   } catch (e) {
     log(`ui inject setup: ${e.message}`);
+  }
+  // Tokens: move a plain tokens.env into tokens.enc once, then take what add_subscription drops into state/incoming.
+  try {
+    require("electron").app.whenReady().then(() => {
+      tokens.migrate({ home: HOME, getCrypt, log });
+      setInterval(() => tokens.consumeIncoming({ home: HOME, getCrypt, log }), 1000).unref?.();
+    }).catch((e) => log(`tokens: ${e && e.stack}`));
+  } catch (e) {
+    log(`tokens setup: ${e.message}`);
   }
   log("hook loaded");
 }

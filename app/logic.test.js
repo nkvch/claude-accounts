@@ -10,6 +10,15 @@ process.env.CLAUDE_ACCOUNTS_HOME = HOME;
 process.env.CC_SESSIONS_ROOT = SESSIONS;
 const logic = require(process.env.LOGIC_UNDER_TEST || "./logic.js");
 
+// A fake safeStorage: "ciphertext" is the text with a prefix, base64'd; anything else does not decrypt.
+const cipher = (text) => Buffer.from(`enc:${text}`).toString("base64");
+globalThis.__ccDecrypt = (b64) => {
+  const t = Buffer.from(b64, "base64").toString();
+  if (!t.startsWith("enc:")) throw new Error("not ciphertext of this store");
+  return t.slice(4);
+};
+const encStore = (tokens) => Object.fromEntries(Object.entries(tokens).map(([k, v]) => [k, cipher(v)]));
+
 const DAY = 24 * 3600 * 1000;
 const write = (rel, data) => {
   const f = path.join(HOME, rel);
@@ -38,7 +47,8 @@ beforeEach(() => {
   fs.rmSync(path.join(HOME, "state"), { recursive: true, force: true });
   fs.rmSync(path.join(SESSIONS, "a"), { recursive: true, force: true });
   config();
-  write("tokens.env", "CC_TOKEN_CR=fake-cr\nCC_TOKEN_BK=fake-bk\n");
+  fs.rmSync(path.join(HOME, "tokens.env"), { force: true });
+  write("tokens.enc", encStore({ CC_TOKEN_CR: "fake-cr", CC_TOKEN_BK: "fake-bk" }));
   write("state/limits.json", { cr: good(), bk: good() });
 });
 
@@ -485,10 +495,10 @@ const SID = "local_0123abcd-4567-89ef-0123-456789abcdef";
 const acctIn = (home, sid, ...args) => spawnSync("bash", [ACCT, ...args], {
   env: { ...process.env, CLAUDE_ACCOUNTS_HOME: home, CLAUDE_CODE_HOST_SESSION_ID: sid }, encoding: "utf8",
 });
-const homeWith = (accounts, tokens = "CC_TOKEN_CR=fake-cr\n") => {
+const homeWith = (accounts, tokens = { CC_TOKEN_CR: "fake-cr" }) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "acct-sid-"));
   fs.writeFileSync(path.join(home, "accounts.json"), JSON.stringify({ accounts }));
-  if (tokens !== undefined) fs.writeFileSync(path.join(home, "tokens.env"), tokens);
+  if (tokens !== undefined) fs.writeFileSync(path.join(home, "tokens.enc"), JSON.stringify(encStore(tokens)));
   return home;
 };
 
@@ -533,4 +543,18 @@ test("acct <name> leaves a broken overrides.json as it is and fails", () => {
   assert.notStrictEqual(r.status, 0);
   assert.strictEqual(fs.readFileSync(path.join(home, "state/overrides.json"), "utf8"), garbage);
   assert.ok(!fs.existsSync(path.join(home, "state/restart", SID)));
+});
+
+test("acct <name> finds the token by its key in tokens.enc, or in the envFile when accounts.json names one", () => {
+  const home = homeWith({ default: {}, cr: { tokenKey: "CC_TOKEN_CR" } }, { CC_TOKEN_OTHER: "x" });
+  assert.notStrictEqual(acctIn(home, SID, "cr").status, 0, "key not in tokens.enc");
+  fs.writeFileSync(path.join(home, "tokens.enc"), JSON.stringify(encStore({ CC_TOKEN_CR: "fake-cr" })));
+  assert.strictEqual(acctIn(home, SID, "cr").status, 0);
+
+  const own = homeWith({ default: {}, cr: { tokenKey: "CC_TOKEN_CR" } }, {});
+  const dotenv = path.join(own, "mine.env");
+  fs.writeFileSync(path.join(own, "accounts.json"), JSON.stringify({ accounts: { default: {}, cr: { tokenKey: "CC_TOKEN_CR" } }, envFile: dotenv }));
+  assert.notStrictEqual(acctIn(own, SID, "cr").status, 0, "envFile has no such key");
+  fs.writeFileSync(dotenv, "CC_TOKEN_CR=fake-cr\n");
+  assert.strictEqual(acctIn(own, SID, "cr").status, 0);
 });

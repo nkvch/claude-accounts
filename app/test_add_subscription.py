@@ -104,34 +104,124 @@ class Names(unittest.TestCase):
     def test_a_taken_reserved_or_colliding_key_is_refused(self):
         for name, key in (("Pers!", "pers"), ("CR!", "cr"), ("Default", "default"), ("auto", "auto")):
             # a key that is free in tokens.env, so only the account/reserved check can refuse it
-            self.assertTrue(a.key_problem(name, key, self.cfg, f"CC_TOKEN_{key.upper()}X", []), name)
-        self.assertIsNone(a.key_problem("Work", "work", self.cfg, "CC_TOKEN_WORK", []))
+            self.assertTrue(a.key_problem(name, key, self.cfg, f"CC_TOKEN_{key.upper()}X", set()), name)
+        self.assertIsNone(a.key_problem("Work", "work", self.cfg, "CC_TOKEN_WORK", set()))
 
-    def test_an_existing_token_line_is_not_overwritten(self):
-        self.assertTrue(a.key_problem("Orphan", "orphan", self.cfg, "CC_TOKEN_ORPHAN", ["CC_TOKEN_ORPHAN=x"]))
+    def test_an_existing_token_key_is_not_overwritten(self):
+        self.assertTrue(a.key_problem("Orphan", "orphan", self.cfg, "CC_TOKEN_ORPHAN", {"CC_TOKEN_ORPHAN"}))
 
     def test_a_non_latin_name_collides_on_the_generic_key_only_when_it_is_taken(self):
         key = "sub"
-        self.assertIsNone(a.key_problem("Работа", key, self.cfg, "CC_TOKEN_SUB", []))
+        self.assertIsNone(a.key_problem("Работа", key, self.cfg, "CC_TOKEN_SUB", set()))
         self.cfg["accounts"]["sub"] = {"tokenKey": "CC_TOKEN_SUB"}
-        self.assertTrue(a.key_problem("Другая", key, self.cfg, "CC_TOKEN_SUB", []))
+        self.assertTrue(a.key_problem("Другая", key, self.cfg, "CC_TOKEN_SUB", set()))
 
-    def test_store_adds_the_account_and_token_and_keeps_the_others(self):
-        a.store(config.load(), "work", "Work", "Pro", "CC_TOKEN_WORK", FULL_TOKEN)
+    def app_takes(self, key, ok=True):
+        """A stand-in for the app: takes the drop file as soon as it appears and, if ok, adds the key to tokens.enc."""
+        drop = os.path.join(config.incoming_dir(), key)
+
+        def run():
+            for _ in range(200):
+                if os.path.exists(drop):
+                    if ok:
+                        enc = os.path.join(self.dir, "tokens.enc")
+                        cur = json.load(open(enc)) if os.path.exists(enc) else {}
+                        cur[key] = "ciphertext"
+                        json.dump(cur, open(enc, "w"))
+                    os.unlink(drop)
+                    return
+                time.sleep(0.02)
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return t
+
+    def drop_files(self):
+        d = config.incoming_dir()
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_store_hands_the_token_to_the_app_and_adds_the_account(self):
+        # tokens.env of an unmigrated setup is not where a new token goes
+        t = self.app_takes("CC_TOKEN_WORK")
+        a.store(config.load(), "work", "Work", "Pro", "CC_TOKEN_WORK", FULL_TOKEN, wait=5)
+        t.join()
         accounts = config.load()["accounts"]
         self.assertEqual(accounts["work"]["tokenKey"], "CC_TOKEN_WORK")
         self.assertEqual(accounts["cr"], self.cfg["accounts"]["cr"])
-        text = open(self.tokens).read()
-        self.assertIn(f"CC_TOKEN_WORK={FULL_TOKEN}", text)
-        self.assertIn("CC_TOKEN_CR=old-cr-token", text)
-        self.assertEqual(stat.S_IMODE(os.stat(self.tokens).st_mode), 0o600)
-        self.assertEqual([f for f in os.listdir(self.dir) if f.startswith(".")], [])
+        self.assertEqual(open(self.tokens).read(), "CC_TOKEN_CR=old-cr-token\n")
+        self.assertEqual(self.drop_files(), [])
+
+    def test_the_drop_file_is_private_while_it_waits(self):
+        seen = {}
+
+        def watch():
+            drop = os.path.join(config.incoming_dir(), "CC_TOKEN_WORK")
+            for _ in range(200):
+                if os.path.exists(drop):
+                    seen["file"] = stat.S_IMODE(os.stat(drop).st_mode)
+                    seen["dir"] = stat.S_IMODE(os.stat(config.incoming_dir()).st_mode)
+                    seen["content"] = open(drop).read()
+                    os.unlink(drop)
+                    return
+                time.sleep(0.02)
+        t = threading.Thread(target=watch, daemon=True)
+        t.start()
+        with self.assertRaises(ValueError):  # nothing adds the key to tokens.enc: the point here is the drop file
+            a.drop_token("CC_TOKEN_WORK", FULL_TOKEN, wait=5)
+        t.join()
+        self.assertEqual((seen["file"], seen["dir"], seen["content"]), (0o600, 0o700, FULL_TOKEN))
+
+    def test_when_the_app_does_not_take_it_the_drop_file_is_removed_and_nothing_is_added(self):
+        before = open(config.ACCOUNTS).read()
+        with self.assertRaises(ValueError) as cm:
+            a.store(config.load(), "work", "Work", "Pro", "CC_TOKEN_WORK", FULL_TOKEN, wait=0.5)
+        self.assertIn("running", str(cm.exception))
+        self.assertEqual(self.drop_files(), [])
+        self.assertEqual(open(config.ACCOUNTS).read(), before)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "tokens.enc")))
+        self.assertNotIn(FULL_TOKEN, str(cm.exception))
+
+    def test_a_drop_file_the_app_took_without_storing_adds_no_account(self):
+        before = open(config.ACCOUNTS).read()
+        t = self.app_takes("CC_TOKEN_WORK", ok=False)
+        with self.assertRaises(ValueError):
+            a.store(config.load(), "work", "Work", "Pro", "CC_TOKEN_WORK", FULL_TOKEN, wait=5)
+        t.join()
+        self.assertEqual(open(config.ACCOUNTS).read(), before)
+
+    def test_a_key_in_the_store_or_waiting_to_be_stored_is_taken(self):
+        with open(os.path.join(self.dir, "tokens.enc"), "w") as f:
+            json.dump({"CC_TOKEN_STORED": "ciphertext"}, f)
+        os.makedirs(config.incoming_dir())
+        open(os.path.join(config.incoming_dir(), "CC_TOKEN_WAITING"), "w").close()
+        keys = config.token_keys(config.load())
+        for key in ("stored", "waiting"):
+            self.assertTrue(a.key_problem(key, key, self.cfg, f"CC_TOKEN_{key.upper()}", keys), key)
 
     def test_store_refuses_a_duplicate_and_changes_nothing(self):
-        before = (open(self.tokens).read(), open(config.ACCOUNTS).read())
-        with self.assertRaises(ValueError):
-            a.store(config.load(), "cr", "CR", "Pro", "CC_TOKEN_CR", FULL_TOKEN)
-        self.assertEqual((open(self.tokens).read(), open(config.ACCOUNTS).read()), before)
+        before = open(config.ACCOUNTS).read()
+        with open(os.path.join(self.dir, "tokens.enc"), "w") as f:
+            json.dump({"CC_TOKEN_STORED": "ciphertext"}, f)
+        for key in ("stored", "cr"):
+            t = self.app_takes(f"CC_TOKEN_{key.upper()}")  # would make a wrongly accepted token succeed
+            with self.assertRaises(ValueError):
+                a.store(config.load(), key, key, "Pro", f"CC_TOKEN_{key.upper()}", FULL_TOKEN, wait=1)
+            t.join()
+        self.assertEqual(open(config.ACCOUNTS).read(), before)
+
+    def test_with_an_envfile_the_token_goes_to_that_file_as_before(self):
+        own = os.path.join(self.dir, "mine.env")
+        with open(own, "w") as f:
+            f.write("CC_TOKEN_CR=old-cr-token\n")
+        self.cfg["envFile"] = own
+        with open(config.ACCOUNTS, "w") as f:
+            json.dump(self.cfg, f)
+        a.store(config.load(), "work", "Work", "Pro", "CC_TOKEN_WORK", FULL_TOKEN)
+        text = open(own).read()
+        self.assertIn(f"CC_TOKEN_WORK={FULL_TOKEN}", text)
+        self.assertIn("CC_TOKEN_CR=old-cr-token", text)
+        self.assertEqual(stat.S_IMODE(os.stat(own).st_mode), 0o600)
+        self.assertEqual(self.drop_files(), [])
+        self.assertEqual(config.load()["accounts"]["work"]["tokenKey"], "CC_TOKEN_WORK")
 
     def test_the_log_masks_the_pasted_code_and_the_token(self):
         code = "ZQ9xv-ONE-TIME-CODE-4711#state77"

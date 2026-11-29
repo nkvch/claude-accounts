@@ -133,23 +133,29 @@ except (OSError, UnicodeError, ValueError, KeyError, TypeError) as e:
 if name not in accounts:
     sys.exit(f"unknown account {name}; known: {', '.join(accounts)}")
 
-def env_value(key):
+def has_token(key):
+    # Key names only: tokens.enc holds ciphertext that only the app can open. An `envFile` setup is checked in its dotenv file.
     f = cfg.get("envFile")
-    path = os.path.abspath(os.path.expanduser(f)) if f else os.path.join(home, "tokens.env")
+    if f:
+        try:
+            for line in open(os.path.abspath(os.path.expanduser(f)), encoding="utf-8"):
+                if line.startswith(key + "=") and line[len(key) + 1:].strip().strip("'\""):
+                    return True
+        except (OSError, UnicodeError):
+            pass
+        return False
     try:
-        for line in open(path, encoding="utf-8"):
-            if line.startswith(key + "="):
-                return line[len(key) + 1:].strip().strip("'\"")
-    except (OSError, UnicodeError):
-        pass
-    return None
+        enc = json.load(open(os.path.join(home, "tokens.enc"), encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return False
+    return isinstance(enc, dict) and bool(enc.get(key))
 
 # The desktop login has no token of its own here; every other account needs one, or the
 # session would silently stay on the desktop login.
 if name != "default":
     key = accounts[name].get("tokenKey")
-    if not key or not env_value(key):
-        sys.exit(f"account {name} has no token in the token file; this session was not moved")
+    if not key or not has_token(key):
+        sys.exit(f"account {name} has no token in the token store; this session was not moved")
 
 p = os.path.join(home, "state/overrides.json")
 os.makedirs(os.path.join(home, "state/restart"), exist_ok=True)

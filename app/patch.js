@@ -11,7 +11,7 @@ const { execFileSync } = require("child_process");
 
 // Everything that runs inside the patched app is copied into its app.asar (the repo folder is
 // writable by any process of the user, the signed bundle is not). build.sh's stamp covers these too.
-const BUNDLED = ["hook.js", "logic.js", "idle.js"];
+const BUNDLED = ["hook.js", "logic.js", "idle.js", "tokens.js"];
 const BUNDLE_DIR = "cc-accounts";
 
 // Hash of everything that decides what a build looks like: this patcher and the bundled files.

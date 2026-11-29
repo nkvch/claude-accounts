@@ -3,8 +3,10 @@
 Native macOS dialogs ask for a name, the plan and where to sign in (a Chrome profile, the
 default browser, or a copied link for any browser); the official `claude setup-token` runs in
 a pseudo-terminal, its sign-in link opens there, the code the page shows goes back through a
-dialog, and the long-lived token it prints is written to the config's token file as CC_TOKEN_<NAME> (never printed). The account
-is then added to accounts.json (see config.py). Prints only status lines.
+dialog, and the long-lived token it prints is handed to the app as a drop file state/incoming/CC_TOKEN_<NAME>
+(the app encrypts it into tokens.enc and removes the file; this script cannot write the store itself, so the app
+must be running), or, when accounts.json names an `envFile`, written to that dotenv file (never printed). The
+account is then added to accounts.json (see config.py). Prints only status lines.
 """
 import fcntl
 import glob
@@ -31,6 +33,7 @@ PLANS = {"Pro": ("Pro", 1), "Max 5x": ("Max", 5), "Team Premium": ("Team Premium
 DEFAULT_BROWSER = "Default browser"
 COPY_LINK = "Copy the link (I'll open it in any browser)"
 LOG = os.path.join(config.STATE, "add_subscription.log")
+DROP_WAIT = 30  # seconds the app gets to take the drop file
 TOKEN = re.compile(r"sk-ant-oat01-[A-Za-z0-9_-]{20,}")
 # Older CLIs print the full authorize link on claude.com/cai; 2.1.330 prints a short one on claude.ai.
 URL = re.compile(r"https://(?:claude\.com/cai|claude\.ai)/oauth/authorize\?[^\s\x07\x1b]+")
@@ -133,7 +136,7 @@ def fail(text):
     return 1
 
 
-def key_problem(name, key, cfg, env_key, env_lines):
+def key_problem(name, key, cfg, env_key, token_keys):
     """Why this name cannot become a new account, or None. Nothing is ever overwritten."""
     if key in ("default", "auto"):
         return f"“{key}” is reserved. Pick another name."
@@ -142,19 +145,59 @@ def key_problem(name, key, cfg, env_key, env_lines):
                 "or digits (the key is the name in lowercase without spaces and symbols; a name with no "
                 "Latin letters needs a Latin one).")
     taken = {a.get("tokenKey") for a in cfg.get("accounts", {}).values()}
-    if env_key in taken or any(l.startswith(env_key + "=") for l in env_lines):
+    if env_key in taken or env_key in token_keys:
         return f"A token {env_key} already exists. Pick another name; nothing was changed."
     return None
 
 
-def store(cfg, key, name, plan, env_key, token, env_file=None):
-    """Write the token, then the account; both atomically, neither over an existing entry."""
-    env_file = env_file or config.env_file(cfg)
-    old = open(env_file, encoding="utf-8").read().splitlines() if os.path.exists(env_file) else []
-    problem = key_problem(name, key, cfg, env_key, old)
+def drop_token(env_key, token, wait=None):
+    """Hand the token to the app: a file only this user can read, in a folder only this user can open,
+    that the app encrypts into tokens.enc and deletes. Returns once the file is gone and the key is in
+    tokens.enc; on timeout the file is removed and ValueError says the app has to be running."""
+    wait = DROP_WAIT if wait is None else wait
+    folder = config.incoming_dir()
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    os.chmod(folder, 0o700)
+    final = os.path.join(folder, env_key)
+    if os.path.exists(final):
+        raise ValueError(f"A token {env_key} is already waiting to be stored. Nothing was changed.")
+    tmp = os.path.join(folder, f".{env_key}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(token)
+        os.rename(tmp, final)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    end = time.time() + wait
+    while os.path.exists(final) and time.time() < end:
+        time.sleep(0.2)
+    if os.path.exists(final):
+        try:
+            os.unlink(final)
+        except FileNotFoundError:
+            pass  # the app took it in the last moment: judged by tokens.enc below
+        else:
+            raise ValueError("The app did not pick the token up within "
+                             f"{wait:g} s. Claude Accounts has to be running to store it; nothing was saved. "
+                             "Start it and try Add subscription again.")
+    if env_key not in config.enc_keys():
+        raise ValueError(f"The app took the token {env_key} but did not store it (see state/hook.log). Nothing was added.")
+
+
+def store(cfg, key, name, plan, env_key, token, wait=None):
+    """Write the token, then the account; neither over an existing entry."""
+    problem = key_problem(name, key, cfg, env_key, config.token_keys(cfg))
     if problem:
         raise ValueError(problem)
-    config.write_atomic(env_file, "\n".join(old + [f"{env_key}={token}"]) + "\n", 0o600)
+    env_file = config.env_file(cfg)
+    if env_file:  # someone's own dotenv file: written as before
+        old = open(env_file, encoding="utf-8").read().splitlines() if os.path.exists(env_file) else []
+        config.write_atomic(env_file, "\n".join(old + [f"{env_key}={token}"]) + "\n", 0o600)
+    else:
+        drop_token(env_key, token, wait)
     cfg["accounts"][key] = {
         "label": name, "tokenKey": env_key, "plan": PLANS[plan][0], "proX": PLANS[plan][1],
         "env": {"CLAUDE_CODE_SUBSCRIPTION_TYPE": "pro" if plan == "Pro" else "max"},
@@ -170,12 +213,11 @@ def main():
     env_key = f"CC_TOKEN_{key.upper()}"
     try:
         cfg = config.load()
-        env_file = config.env_file(cfg)
-        old = open(env_file, encoding="utf-8").read().splitlines() if os.path.exists(env_file) else []
+        keys = config.token_keys(cfg)
     except (OSError, ValueError, AttributeError) as e:
-        return fail(f"Couldn't read accounts.json or the token file ({e}). Nothing was changed.")
+        return fail(f"Couldn't read accounts.json or the token store ({e}). Nothing was changed.")
     # Before the sign-in, so nobody walks through it for a name that cannot be used.
-    problem = key_problem(name, key, cfg, env_key, old)
+    problem = key_problem(name, key, cfg, env_key, keys)
     if problem:
         return fail(problem + " Nothing was changed.")
     plan = choose("Which plan is it?", list(PLANS))

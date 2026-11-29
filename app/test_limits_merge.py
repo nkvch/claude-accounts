@@ -61,7 +61,9 @@ class Limits(unittest.TestCase):
         self.assertEqual(out["default"]["seven"], 9)
 
     def test_a_plan_without_a_five_hour_window_keeps_its_weekly_numbers(self):
-        home = make_home({"ultra": {"tokenKey": "CC_TOKEN_ULTRA"}}, tokens="CC_TOKEN_ULTRA=fake\n")
+        home = make_home({"ultra": {"tokenKey": "CC_TOKEN_ULTRA"}}, tokens="CC_TOKEN_ULTRA=fake\n", envFile=os.path.join(tempfile.mkdtemp(), "tok.env"))
+        with open(json.load(open(os.path.join(home, "accounts.json")))["envFile"], "w") as f:
+            f.write("CC_TOKEN_ULTRA=fake\n")
         r = run_script(None, home, code=RUNNER)
         self.assertEqual(r.returncode, 0, r.stderr)
         got = json.loads(r.stdout)["ultra"]

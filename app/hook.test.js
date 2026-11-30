@@ -110,3 +110,83 @@ test("hook.log that exists with mode 644 is tightened to 600 by the next write",
   assert.match(readLog(), /given up/);
   assert.strictEqual(fs.statSync(LOG).mode & 0o777, 0o600);
 });
+
+const RC_FILE = path.join(HOME, "state/rc-live.json");
+// A fresh app start: nothing restored yet, not quitting, the app's globals as given.
+const appStart = ({ live = [], on } = {}) => {
+  Object.assign(hook.rcState, { restored: false, quitting: false, last: undefined });
+  globalThis.__ccRcLive = () => live;
+  globalThis.__ccRcOn = on;
+};
+const runApp = async (live) => {
+  appStart({ live, on: async () => ({ ok: true }) });
+  await hook.rcRestore({ waitMs: 0 });
+  hook.rcSnapshot();
+};
+
+test("remote control: after a restart only the sessions that had it on get it back", async () => {
+  fs.rmSync(RC_FILE, { force: true });
+  await runApp(["local_on"]);
+  hook.rcQuit();
+  const asked = [];
+  appStart({ on: async (sid) => { asked.push(sid); return { ok: true }; } });
+  await hook.rcRestore({ waitMs: 0 });
+  assert.deepStrictEqual(asked, ["local_on"]);
+});
+
+test("remote control: sessions dropping it while the app quits still get it back", async () => {
+  fs.rmSync(RC_FILE, { force: true });
+  await runApp(["local_on"]);
+  hook.rcQuit();
+  globalThis.__ccRcLive = () => [];
+  hook.rcSnapshot();
+  const asked = [];
+  appStart({ on: async (sid) => { asked.push(sid); return { ok: true }; } });
+  await hook.rcRestore({ waitMs: 0 });
+  assert.deepStrictEqual(asked, ["local_on"]);
+});
+
+test("remote control: turned off by the user before quitting, it stays off", async () => {
+  fs.rmSync(RC_FILE, { force: true });
+  await runApp(["local_on"]);
+  globalThis.__ccRcLive = () => [];
+  hook.rcSnapshot();
+  hook.rcQuit();
+  const asked = [];
+  appStart({ on: async (sid) => { asked.push(sid); return { ok: true }; } });
+  await hook.rcRestore({ waitMs: 0 });
+  assert.deepStrictEqual(asked, []);
+});
+
+test("remote control: the empty list right after start does not erase what is to be restored", async () => {
+  fs.rmSync(RC_FILE, { force: true });
+  await runApp(["local_on"]);
+  hook.rcQuit();
+  appStart({ live: [], on: undefined });
+  hook.rcSnapshot(); // sessions not loaded yet, restore not done
+  const asked = [];
+  appStart({ on: async (sid) => { asked.push(sid); return { ok: true }; } });
+  await hook.rcRestore({ waitMs: 0 });
+  assert.deepStrictEqual(asked, ["local_on"]);
+});
+
+test("remote control: a session the app has not loaded yet is tried again until it is there", async () => {
+  fs.rmSync(RC_FILE, { force: true });
+  await runApp(["local_late"]);
+  hook.rcQuit();
+  let calls = 0;
+  appStart({ on: async () => (++calls < 3 ? { ok: false, error: "gone" } : { ok: true }) });
+  await hook.rcRestore({ waitMs: 1000, stepMs: 1 });
+  assert.strictEqual(calls, 3);
+  assert.match(readLog(), /remote control back on for local_late/);
+});
+
+test("remote control: an archived session is not retried", async () => {
+  fs.rmSync(RC_FILE, { force: true });
+  await runApp(["local_arch"]);
+  hook.rcQuit();
+  let calls = 0;
+  appStart({ on: async () => { calls++; return { ok: false, error: "archived" }; } });
+  await hook.rcRestore({ waitMs: 1000, stepMs: 1 });
+  assert.strictEqual(calls, 1);
+});

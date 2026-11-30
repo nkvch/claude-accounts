@@ -100,7 +100,12 @@ const mgrFile = pickOne(chunks, (f) => /refreshOutputStyles:\(\.\.\.([\w$]+)\)=>
 let m = mgrFile === spawnFile ? s : fs.readFileSync(mgrFile, "utf8");
 m = once(m, /refreshOutputStyles:\(\.\.\.([\w$]+)\)=>this\.refreshOutputStyles\(\.\.\.\1\)/,
   // __ccRestartWhy: refreshOutputStyles answers false for several reasons; this names the first that applies (for the hook's log).
-  `refreshOutputStyles:(globalThis.__ccRestart=(sid)=>this.refreshOutputStyles(sid),globalThis.__ccRestartWhy=(sid)=>{let n=this.sessions.get(sid);return!n?"gone":n.isArchived?"archived":n.sshConfig||n.backend?.kind!=="local"?"not a local session":n.remoteControlEnabled?"remote control on":n.isRunning||n.pendingCycle?"busy":"blocked (input pending, unsaved work or another restart)"},(...$1)=>this.refreshOutputStyles(...$1))`, "quiet restart");
+  `refreshOutputStyles:(globalThis.__ccRestart=(sid)=>this.refreshOutputStyles(sid),globalThis.__ccRestartWhy=(sid)=>{let n=this.sessions.get(sid);return!n?"gone":n.isArchived?"archived":n.sshConfig||n.backend?.kind!=="local"?"not a local session":n.remoteControlEnabled?"remote control on":n.isRunning||n.pendingCycle?"busy":"blocked (input pending, unsaved work or another restart)"},` +
+  // __ccRcLive / __ccRcOn: which sessions have Remote Control on now, and the app's own switch to turn it on
+  // (the one the session's toggle uses), so hook.js turns it back on after a restart for exactly those sessions.
+  `globalThis.__ccRcLive=()=>[...this.sessions.values()].filter(n=>(n.remoteControlEnabled===!0||n.remoteControlConnecting===!0)&&!n.isArchived).map(n=>n.sessionId),` +
+  `globalThis.__ccRcOn=(sid)=>{let n=this.sessions.get(sid);return!n?Promise.resolve({ok:!1,error:"gone"}):n.isArchived?Promise.resolve({ok:!1,error:"archived"}):this.toggleRemoteControl(sid,!0,{inThisApp:!0})},` +
+  `(...$1)=>this.refreshOutputStyles(...$1))`, "quiet restart");
 if (mgrFile === spawnFile) s = m; else fs.writeFileSync(mgrFile, m);
 fs.writeFileSync(spawnFile, s);
 

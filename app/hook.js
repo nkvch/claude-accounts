@@ -192,6 +192,83 @@ async function restartPending() {
   }
 }
 
+// Remote Control kept across app restarts. The app itself turns Remote Control back on after a restart only when
+// it quit to install an update; after any other quit the sessions come back without it. So the sessions that
+// have it on are written to state/rc-live.json while the app runs (__ccRcLive, from the patch), the list is
+// frozen once the app starts quitting (Remote Control goes off as sessions close, that is not the user turning
+// it off), and at the next start exactly those sessions get it back through the app's own switch (__ccRcOn).
+// A session without Remote Control stays without it.
+const RC_FILE = path.join(HOME, "state/rc-live.json");
+const RC_WAIT_MS = 3 * 60 * 1000;
+const RC_STEP_MS = 3000;
+const rc = { restored: false, quitting: false, last: undefined };
+
+function rcRead() {
+  let raw;
+  try { raw = fs.readFileSync(RC_FILE, "utf8"); } catch (e) {
+    if (e.code !== "ENOENT") log(`remote control: cannot read ${RC_FILE}: ${e.message}`);
+    return [];
+  }
+  try {
+    const ids = JSON.parse(raw);
+    if (!Array.isArray(ids) || !ids.every((x) => typeof x === "string")) throw new Error("not a list of session ids");
+    return ids;
+  } catch (e) {
+    log(`remote control: ${RC_FILE} unusable, nothing restored: ${e.message}`);
+    return [];
+  }
+}
+
+function rcSnapshot() {
+  if (!rc.restored || rc.quitting || !globalThis.__ccRcLive) return;
+  const ids = [...new Set(globalThis.__ccRcLive())].sort();
+  const next = JSON.stringify(ids);
+  if (next === rc.last) return;
+  fs.mkdirSync(path.dirname(RC_FILE), { recursive: true });
+  logic().writeAtomic(RC_FILE, next, 0o600);
+  rc.last = next;
+  log(`remote control on: ${ids.length ? ids.join(", ") : "none"}`);
+}
+
+function rcQuit() {
+  if (rc.quitting) return;
+  try { rcSnapshot(); } catch (e) { log(`remote control snapshot at quit: ${e && e.stack}`); }
+  rc.quitting = true;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Turns Remote Control back on for the sessions recorded before the restart. The app loads its sessions some
+// time after the hook starts, so a session not found yet (or a switch that fails) is tried again until RC_WAIT_MS.
+async function rcRestore({ waitMs = RC_WAIT_MS, stepMs = RC_STEP_MS } = {}) {
+  const pending = new Map(rcRead().map((sid) => [sid, "the app's switch did not appear"]));
+  const deadline = Date.now() + waitMs;
+  try {
+    while (pending.size) {
+      if (globalThis.__ccRcOn) {
+        for (const sid of [...pending.keys()]) {
+          let r;
+          try { r = await globalThis.__ccRcOn(sid); } catch (e) { r = { ok: false, error: e && e.message }; }
+          if (r && r.ok) {
+            pending.delete(sid);
+            log(`remote control back on for ${sid}`);
+          } else if (r && r.error === "archived") {
+            pending.delete(sid);
+            log(`remote control not restored for ${sid}: the session is archived`);
+          } else {
+            pending.set(sid, (r && r.error) || "no answer");
+          }
+        }
+      }
+      if (!pending.size || Date.now() >= deadline) break;
+      await sleep(stepMs);
+    }
+    for (const [sid, why] of pending) log(`remote control not restored for ${sid} after ${Math.round(waitMs / 1000)} s: ${why}`);
+  } finally {
+    rc.restored = true;
+  }
+}
+
 // Timers and probes belong to Electron's main process only. This file can also be loaded by a
 // plain node process (hook.log once showed "Cannot find module 'electron'" followed by "hook loaded").
 function start() {
@@ -199,6 +276,14 @@ function start() {
   setInterval(refresh, REFRESH_MS).unref?.();
   setInterval(() => restartPending().catch((e) => log(`restart: ${e && e.stack}`)), 1000).unref?.();
   setInterval(watchAccounts, 1000).unref?.();
+  setInterval(() => { try { rcSnapshot(); } catch (e) { log(`remote control snapshot: ${e && e.stack}`); } }, 2000).unref?.();
+  try {
+    const { app } = require("electron");
+    app.on("before-quit", rcQuit);
+    app.whenReady().then(() => rcRestore()).catch((e) => log(`remote control restore: ${e && e.stack}`));
+  } catch (e) {
+    log(`remote control setup: ${e.message}`);
+  }
 
   // Optional page tweaks of the user's own: HOME/inject.js runs in every page of the app on
   // load and again whenever the file is saved.
@@ -233,6 +318,10 @@ function start() {
 }
 
 exports.restartPending = restartPending;
+exports.rcRestore = rcRestore;
+exports.rcSnapshot = rcSnapshot;
+exports.rcQuit = rcQuit;
+exports.rcState = rc;
 
 if (process.type === "browser") start();
 else log(`hook not started: process.type is ${process.type}, not the Electron main process`);

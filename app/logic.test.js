@@ -436,6 +436,34 @@ test("a failed probe keeps the last good numbers, adds the error, and says so in
   assert.ok(!hookLog().some((l) => l.includes("fake-cr")));
 });
 
+test("a request that got no answer is tried again: a blip leaves good numbers and no failure in the log", async () => {
+  logic.PROBE_RETRY_MS.fill(0);
+  write("state/limits.json", {});
+  let calls = 0;
+  const flaky = async (...args) => {
+    calls++;
+    if (calls % 2 === 1) throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+    return answer(200, GOOD_HEADERS)(...args);
+  };
+  const before = hookLog().length;
+  await withFetch(flaky, () => logic.refreshLimits({ chosen: new Map() }));
+  assert.strictEqual(limitsFile().cr.seven, 20);
+  assert.strictEqual(limitsFile().cr.error, undefined);
+  assert.ok(!hookLog().slice(before).some((l) => l.includes("failed")));
+});
+
+test("a server answer is not retried, a dead network is tried three times in all", async () => {
+  logic.PROBE_RETRY_MS.fill(0);
+  write("state/limits.json", {});
+  let calls = 0;
+  await withFetch(async (...a) => { calls++; return answer(529)(...a); }, () => logic.refreshLimits({ chosen: new Map() }));
+  const perAccount529 = calls;
+  calls = 0;
+  await withFetch(async () => { calls++; throw new TypeError("fetch failed"); }, () => logic.refreshLimits({ chosen: new Map() }));
+  assert.strictEqual(calls, perAccount529 * 3);
+  assert.strictEqual(limitsFile().cr.error, "TypeError");
+});
+
 test("a network failure says why in hook.log and in limits.json, and a later good probe clears it", async () => {
   write("state/limits.json", {});
   const state = { chosen: new Map() };

@@ -247,7 +247,20 @@ exports.acct = (state, sessionId, cwd, env) => {
 };
 
 // One 1-token Haiku call per subscription; the numbers come from its rate-limit headers.
+// A request that never got an answer (no network, DNS, reset, timeout) is tried again after a
+// pause; an answer from the server, even an error, is final.
+const PROBE_TIMEOUT_MS = 8000;
+const PROBE_RETRY_MS = [2000, 5000];
 async function probe(token) {
+  let r = await probeOnce(token);
+  for (let i = 0; i < PROBE_RETRY_MS.length && r.error && !r.http; i++) {
+    await new Promise((done) => setTimeout(done, PROBE_RETRY_MS[i]));
+    r = await probeOnce(token);
+  }
+  return r;
+}
+
+async function probeOnce(token) {
   try {
     const r = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
@@ -260,7 +273,7 @@ async function probe(token) {
         system: "You are Claude Code, Anthropic's official CLI for Claude.",
         messages: [{ role: "user", content: "hi" }],
       }),
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     });
     const h = (k) => r.headers.get(`anthropic-ratelimit-unified-${k}`);
     // Ultra plans have no 5-hour window: they answer with the weekly headers only (five = null).
@@ -323,3 +336,4 @@ exports.readObject = readObject;
 exports.writeAtomic = writeAtomic;
 exports.best = best;
 exports.config = config;
+exports.PROBE_RETRY_MS = PROBE_RETRY_MS; // tests shorten the pauses

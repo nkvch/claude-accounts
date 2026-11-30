@@ -104,7 +104,9 @@ m = once(m, /refreshOutputStyles:\(\.\.\.([\w$]+)\)=>this\.refreshOutputStyles\(
   // __ccRcLive / __ccRcOn: which sessions have Remote Control on now, and the app's own switch to turn it on
   // (the one the session's toggle uses), so hook.js turns it back on after a restart for exactly those sessions.
   `globalThis.__ccRcLive=()=>[...this.sessions.values()].filter(n=>(n.remoteControlEnabled===!0||n.remoteControlConnecting===!0)&&!n.isArchived).map(n=>n.sessionId),` +
-  `globalThis.__ccRcOn=(sid)=>{let n=this.sessions.get(sid);return!n?Promise.resolve({ok:!1,error:"gone"}):n.isArchived?Promise.resolve({ok:!1,error:"archived"}):this.toggleRemoteControl(sid,!0,{inThisApp:!0})},` +
+  // A session whose process is not running is started first, the way the app's own restore after an update does
+  // (warmSession with warmTrigger "launch_quit_resume"): Remote Control refuses a session without one.
+  `globalThis.__ccRcOn=async(sid)=>{let n=this.sessions.get(sid);if(!n)return{ok:!1,error:"gone"};if(n.isArchived)return{ok:!1,error:"archived"};if(n.query==null){if(!this.sessionLifecycle?.warmSession)return{ok:!1,error:"cannot start the session: sessionLifecycle.warmSession is missing"};await this.sessionLifecycle.warmSession(sid,{warmTrigger:"launch_quit_resume"})}return this.toggleRemoteControl(sid,!0,{inThisApp:!0})},` +
   `(...$1)=>this.refreshOutputStyles(...$1))`, "quiet restart");
 if (mgrFile === spawnFile) s = m; else fs.writeFileSync(mgrFile, m);
 fs.writeFileSync(spawnFile, s);

@@ -280,23 +280,27 @@ async function probe(token) {
       at: Date.now(),
     };
   } catch (e) {
-    return { error: e.name || "error", at: Date.now() };
+    // fetch says only "TypeError: fetch failed"; the reason (DNS, refused, reset, timeout) is in `cause`.
+    const detail = [e.message, e.cause && (e.cause.code || e.cause.message)].filter(Boolean).join(": ");
+    return { error: e.name || "error", detail, at: Date.now() };
   }
 }
 
 // limits.json, one entry per account. A good probe stores the numbers and `at` (when they were
 // measured). A failed probe keeps the last good numbers and adds
 //   error  what failed (an error code, "HTTP <status>", or the exception name)
+//   detail for an exception, its message and cause ("fetch failed: ECONNRESET"); absent otherwise
 //   at     when this probe failed
 //   okAt   when the kept numbers were measured (missing when there never were any)
 // so `error` set means "do not trust this entry for a choice", and the numbers are only for
 // display: show them with the error and the age `now - okAt`.
 function failedEntry(prev, failed) {
   const { error, at } = failed;
-  if (!prev) return { error, at };
-  const { error: _e, at: prevAt, okAt, ...good } = prev;
+  const why = failed.detail ? { error, detail: failed.detail, at } : { error, at };
+  if (!prev) return why;
+  const { error: _e, detail: _d, at: prevAt, okAt, ...good } = prev;
   const since = prev.error ? okAt : prevAt;
-  return since ? { ...good, error, at, okAt: since } : { error, at };
+  return since ? { ...good, ...why, okAt: since } : why;
 }
 
 exports.refreshLimits = async (state) => {
@@ -307,7 +311,7 @@ exports.refreshLimits = async (state) => {
     if (!token) continue;
     const r = await probe(token);
     if (!r.error) { out[name] = r; continue; }
-    log(`limits: probe of ${name} failed: ${r.error}${r.http ? ` (HTTP ${r.http})` : ""}`);
+    log(`limits: probe of ${name} failed: ${r.error}${r.http ? ` (HTTP ${r.http})` : ""}${r.detail ? ` (${r.detail})` : ""}`);
     out[name] = failedEntry(out[name], r);
   }
   try { writeAtomic(LIMITS, JSON.stringify(out, null, 1)); } catch (e) { log(`limits: cannot save limits.json: ${e.message}`); }

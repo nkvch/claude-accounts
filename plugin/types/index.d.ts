@@ -5,6 +5,7 @@ export type Probe = {
   fiveReset?: number | null
   sevenReset?: number | null
   error?: string
+  detail?: string
   unknown?: boolean
   status?: string
   at?: number

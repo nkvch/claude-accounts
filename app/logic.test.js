@@ -436,6 +436,19 @@ test("a failed probe keeps the last good numbers, adds the error, and says so in
   assert.ok(!hookLog().some((l) => l.includes("fake-cr")));
 });
 
+test("a network failure says why in hook.log and in limits.json, and a later good probe clears it", async () => {
+  write("state/limits.json", {});
+  const state = { chosen: new Map() };
+  const down = async () => { throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) }); };
+  await withFetch(down, () => logic.refreshLimits(state));
+  assert.strictEqual(limitsFile().cr.error, "TypeError");
+  assert.match(limitsFile().cr.detail, /fetch failed: ECONNREFUSED/);
+  assert.ok(hookLog().some((l) => l.includes("probe of cr failed: TypeError") && l.includes("ECONNREFUSED")));
+  await withFetch(answer(200, GOOD_HEADERS), () => logic.refreshLimits(state));
+  assert.strictEqual(limitsFile().cr.detail, undefined);
+  assert.strictEqual(limitsFile().cr.error, undefined);
+});
+
 test("a failed probe with nothing good before it stores just the error", async () => {
   write("state/limits.json", {});
   await withFetch(answer(500), () => logic.refreshLimits({ chosen: new Map() }));

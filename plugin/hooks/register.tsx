@@ -490,7 +490,7 @@ export const register: Register = on => {
       const resetCols = cell * Math.max(fiveText.length, sevenText.length)
       return (
         <Box flexDirection="column" gap="sm">
-          {p.error && <Box key={`error-${name}`}><Text size="footnote" color="warning">{`Not live: couldn't check (${p.error}). Numbers from ${typeof p.okAt === 'number' ? `${when(p.okAt)}, ${ago(now - p.okAt)}` : 'an earlier check'}`}</Text></Box>}
+          {p.error && <Box key={`error-${name}`}><Text size="footnote" color="warning">{`Not live: couldn't check (${p.detail || p.error}). Numbers from ${typeof p.okAt === 'number' ? `${when(p.okAt)}, ${ago(now - p.okAt)}` : 'an earlier check'}`}</Text></Box>}
           {!p.error && stale && <Box key={`stale-${name}`}><Text size="footnote" color="warning">{`Not live, last checked ${when(p.at!)}, ${ago(now - p.at!)}`}</Text></Box>}
           {p.five != null && meter(`${key}-5`, '5 hours', p.five, p.fiveReset, barOf(name), WINDOW_MS.five, resetCols, live)}
           {p.seven != null && meter(`${key}-7`, 'Week', p.seven, p.sevenReset, barOf(name), WINDOW_MS.seven, resetCols, live)}

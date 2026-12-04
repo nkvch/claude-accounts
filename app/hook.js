@@ -269,6 +269,61 @@ async function rcRestore({ waitMs = RC_WAIT_MS, stepMs = RC_STEP_MS } = {}) {
   }
 }
 
+// Messages into a chat from outside the UI (call-stas: Stas's Telegram answer). A request is a file
+// state/say/<id>.json {session, text}, written atomically by chat_say.sh; the app's own send (__ccSay, from the patch)
+// delivers it as Stas's turn, and the outcome is written to <id>.result. `alive` is touched on every tick so the
+// sender can tell the app path is up. The folder is 0700 and a request that is not a plain file of this user is dropped.
+const SAY = path.join(HOME, "state/say");
+const SAY_MAX = 20000;
+const SAY_RESULT_KEEP_MS = 10 * 60 * 1000;
+let saying = false;
+
+function sayResult(id, result) {
+  logic().writeAtomic(path.join(SAY, `${id}.result`), JSON.stringify(result), 0o600);
+}
+
+async function sayPending() {
+  if (saying) return;
+  saying = true;
+  try {
+    fs.mkdirSync(SAY, { recursive: true, mode: 0o700 });
+    fs.chmodSync(SAY, 0o700);
+    fs.closeSync(fs.openSync(path.join(SAY, "alive"), "w", 0o600));
+    for (const name of fs.readdirSync(SAY)) {
+      const file = path.join(SAY, name);
+      if (name.endsWith(".result")) {
+        try { if (Date.now() - fs.statSync(file).mtimeMs > SAY_RESULT_KEEP_MS) fs.rmSync(file, { force: true }); } catch {}
+        continue;
+      }
+      if (!/^[\w-]+\.json$/.test(name)) continue;
+      const id = name.slice(0, -5);
+      let req;
+      try {
+        const st = fs.lstatSync(file);
+        if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o077) !== 0) throw new Error("not a private file of this user");
+        req = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (!req || !/^local_[0-9a-f-]+$/.test(req.session) || typeof req.text !== "string" || !req.text.trim() || req.text.length > SAY_MAX) throw new Error("bad request");
+      } catch (e) {
+        log(`say ${id}: dropped, ${e.message}`);
+        fs.rmSync(file, { force: true });
+        sayResult(id, { ok: false, error: "bad request" });
+        continue;
+      }
+      fs.rmSync(file, { force: true }); // taken: whatever happens next, it is never sent twice
+      let r;
+      try {
+        r = globalThis.__ccSay ? await globalThis.__ccSay(req.session, req.text) : { ok: false, error: "unavailable" };
+      } catch (e) {
+        r = { ok: false, error: (e && e.message) || "send failed" };
+      }
+      log(`say ${req.session}: ${r && r.ok ? "delivered" : `not delivered (${r && r.error})`}`);
+      sayResult(id, { ok: !!(r && r.ok), error: r && r.error });
+    }
+  } finally {
+    saying = false;
+  }
+}
+
 // Timers and probes belong to Electron's main process only. This file can also be loaded by a
 // plain node process (hook.log once showed "Cannot find module 'electron'" followed by "hook loaded").
 function start() {
@@ -276,6 +331,7 @@ function start() {
   setInterval(refresh, REFRESH_MS).unref?.();
   setInterval(() => restartPending().catch((e) => log(`restart: ${e && e.stack}`)), 1000).unref?.();
   setInterval(watchAccounts, 1000).unref?.();
+  setInterval(() => sayPending().catch((e) => log(`say: ${e && e.stack}`)), 500).unref?.();
   setInterval(() => { try { rcSnapshot(); } catch (e) { log(`remote control snapshot: ${e && e.stack}`); } }, 2000).unref?.();
   try {
     const { app } = require("electron");
@@ -319,6 +375,7 @@ function start() {
 
 exports.restartPending = restartPending;
 exports.rcRestore = rcRestore;
+exports.sayPending = sayPending;
 exports.rcSnapshot = rcSnapshot;
 exports.rcQuit = rcQuit;
 exports.rcState = rc;

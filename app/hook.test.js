@@ -190,3 +190,56 @@ test("remote control: an archived session is not retried", async () => {
   await hook.rcRestore({ waitMs: 1000, stepMs: 1 });
   assert.strictEqual(calls, 1);
 });
+
+const SAY = path.join(HOME, "state/say");
+const sayRequest = (id, body, mode = 0o600) => {
+  fs.mkdirSync(SAY, { recursive: true });
+  const f = path.join(SAY, `${id}.json`);
+  fs.writeFileSync(f, typeof body === "string" ? body : JSON.stringify(body));
+  fs.chmodSync(f, mode);
+  return f;
+};
+const sayResult = (id) => JSON.parse(fs.readFileSync(path.join(SAY, `${id}.result`), "utf8"));
+
+test("say: a request is sent through the app's own send and answered once", async () => {
+  const sent = [];
+  globalThis.__ccSay = async (sid, text) => { sent.push([sid, text]); return { ok: true }; };
+  sayRequest("a1", { session: "local_ab-12", text: "Да, катим" });
+  await hook.sayPending();
+  await hook.sayPending();
+  assert.deepStrictEqual(sent, [["local_ab-12", "Да, катим"]]);
+  assert.strictEqual(sayResult("a1").ok, true);
+  assert.strictEqual(fs.existsSync(path.join(SAY, "a1.json")), false);
+});
+
+test("say: the app's refusal comes back to the sender with its reason", async () => {
+  globalThis.__ccSay = async () => ({ ok: false, error: "archived" });
+  sayRequest("a2", { session: "local_ab-12", text: "x" });
+  await hook.sayPending();
+  assert.deepStrictEqual(sayResult("a2"), { ok: false, error: "archived" });
+});
+
+test("say: an app without the send switch says it is unavailable, so the sender can type instead", async () => {
+  delete globalThis.__ccSay;
+  sayRequest("a3", { session: "local_ab-12", text: "x" });
+  await hook.sayPending();
+  assert.strictEqual(sayResult("a3").error, "unavailable");
+});
+
+test("say: requests that are not a private file of this user, or name no real session, are never sent", async () => {
+  const sent = [];
+  globalThis.__ccSay = async (sid, text) => { sent.push(sid); return { ok: true }; };
+  sayRequest("b1", { session: "local_ab-12", text: "from someone else" }, 0o666);
+  sayRequest("b2", { session: "../../etc", text: "x" });
+  sayRequest("b3", { session: "local_ab-12", text: "   " });
+  sayRequest("b4", "not json");
+  await hook.sayPending();
+  assert.deepStrictEqual(sent, []);
+  for (const id of ["b1", "b2", "b3", "b4"]) assert.strictEqual(sayResult(id).ok, false);
+});
+
+test("say: the sender can see the app side is alive, and the folder is private", async () => {
+  await hook.sayPending();
+  assert.ok(Date.now() - fs.statSync(path.join(SAY, "alive")).mtimeMs < 5000);
+  assert.strictEqual(fs.statSync(SAY).mode & 0o077, 0);
+});

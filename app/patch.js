@@ -107,6 +107,10 @@ m = once(m, /refreshOutputStyles:\(\.\.\.([\w$]+)\)=>this\.refreshOutputStyles\(
   // A session whose process is not running is started first, the way the app's own restore after an update does
   // (warmSession with warmTrigger "launch_quit_resume"): Remote Control refuses a session without one.
   `globalThis.__ccRcOn=async(sid)=>{let n=this.sessions.get(sid);if(!n)return{ok:!1,error:"gone"};if(n.isArchived)return{ok:!1,error:"archived"};if(n.query==null){if(!this.sessionLifecycle?.warmSession)return{ok:!1,error:"cannot start the session: sessionLifecycle.warmSession is missing"};await this.sessionLifecycle.warmSession(sid,{warmTrigger:"launch_quit_resume"})}return this.toggleRemoteControl(sid,!0,{inThisApp:!0})},` +
+  // __ccSay: a message into a local session as the person's own turn, the call the composer's send ends in
+  // (LocalSessions.sendMessage -> manager.sendMessage with initiator "user"); "unpressed" because nobody pressed Enter.
+  // hook.js feeds it from state/say (the Telegram answer of call-stas), so it works with the screen locked.
+  `globalThis.__ccSay=async(sid,text)=>{let n=this.sessions.get(sid);if(!n)return{ok:!1,error:"gone"};if(n.isArchived)return{ok:!1,error:"archived"};if(n.query==null){if(!this.sessionLifecycle?.warmSession)return{ok:!1,error:"cannot start the session: sessionLifecycle.warmSession is missing"};await this.sessionLifecycle.warmSession(sid,{warmTrigger:"launch_quit_resume"})}let r=await this.sendMessage(sid,text,void 0,{initiator:"user",unpressed:!0});return r&&r.delivered?{ok:!0}:{ok:!1,error:(r&&r.reason)||"not delivered"}},` +
   `(...$1)=>this.refreshOutputStyles(...$1))`, "quiet restart");
 if (mgrFile === spawnFile) s = m; else fs.writeFileSync(mgrFile, m);
 fs.writeFileSync(spawnFile, s);

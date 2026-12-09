@@ -401,3 +401,103 @@ test("say: the sender can see the app side is alive, and the folder is private",
   assert.ok(Date.now() - fs.statSync(path.join(SAY, "alive")).mtimeMs < 5000);
   assert.strictEqual(fs.statSync(SAY).mode & 0o077, 0);
 });
+
+// Always-on list from the shared registry (accounts.json rcRegistry).
+const ACCOUNTS_FILE = path.join(HOME, "accounts.json");
+const REG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "ccreg-"));
+const A = "local_4f0b4258-82d5-4a2f-bc1f-b7f4874c2717";
+const B = "local_065e78cf-60aa-48e5-8a19-d836eafbaacf";
+const C = "local_961a9fb8-1ee6-44d6-bfa0-896087097c40";
+const registry = (sessions) => JSON.stringify({ _: "note", sessions });
+const askedFor = async (sessionsOn = []) => {
+  const asked = [];
+  appRunning({ live: sessionsOn, on: async (sid) => { asked.push(sid); return { ok: true }; } });
+  await hook.rcKeep();
+  return asked;
+};
+const withRegistry = async (key, fn) => {
+  fs.writeFileSync(ACCOUNTS_FILE, JSON.stringify(key === undefined ? { accounts: {} } : { accounts: {}, rcRegistry: key }));
+  try { await fn(); } finally { fs.rmSync(ACCOUNTS_FILE, { force: true }); }
+};
+
+test("registry: only sessions with remote true are kept on, remote false and missing are left alone", async () => {
+  const file = path.join(REG_DIR, "r1.json");
+  fs.writeFileSync(file, registry([{ id: A, remote: true }, { id: B, remote: false }, { id: C }]));
+  await withRegistry(file, async () => assert.deepStrictEqual(await askedFor(), [A]));
+});
+
+test("registry: a session turned to remote false in the registry is no longer forced on without a restart", async () => {
+  const file = path.join(REG_DIR, "r2.json");
+  fs.writeFileSync(file, registry([{ id: A, remote: true }]));
+  await withRegistry(file, async () => {
+    assert.deepStrictEqual(await askedFor(), [A]);
+    fs.writeFileSync(file, registry([{ id: A, remote: false }]));
+    assert.deepStrictEqual(await askedFor(), []);
+  });
+});
+
+test("registry: restore at start also turns on the remote true sessions", async () => {
+  const file = path.join(REG_DIR, "r3.json");
+  fs.writeFileSync(file, registry([{ id: A, remote: true }, { id: B, remote: false }]));
+  fs.rmSync(RC_FILE, { force: true });
+  await withRegistry(file, async () => {
+    const asked = [];
+    appStart({ on: async (sid) => { asked.push(sid); return { ok: true }; } });
+    await hook.rcRestore({ waitMs: 0 });
+    assert.deepStrictEqual(asked, [A]);
+  });
+});
+
+test("registry: a malformed id is ignored, the valid ones still work, and the problem is logged once", async () => {
+  const file = path.join(REG_DIR, "r4.json");
+  fs.writeFileSync(file, registry([{ id: "../../etc", remote: true }, { id: A, remote: true }, { remote: true }]));
+  await withRegistry(file, async () => {
+    assert.deepStrictEqual(await askedFor(), [A]);
+    assert.deepStrictEqual(await askedFor(), [A]);
+    assert.strictEqual(readLog().match(/ignoring session id "\.\.\/\.\.\/etc"/g).length, 1);
+    assert.strictEqual(readLog().match(/ignoring session id/g).length, 2); // one line per distinct problem
+  });
+});
+
+test("registry: a wrong shape is logged once and treated as empty", async () => {
+  const file = path.join(REG_DIR, "r5.json");
+  fs.writeFileSync(file, JSON.stringify({ sessions: "nope" }));
+  await withRegistry(file, async () => {
+    assert.deepStrictEqual(await askedFor(), []);
+    assert.deepStrictEqual(await askedFor(), []);
+    assert.strictEqual(readLog().match(/unusable/g).length, 1);
+  });
+});
+
+test("registry: a missing registry file is empty and silent", async () => {
+  await withRegistry(path.join(REG_DIR, "absent.json"), async () => {
+    assert.deepStrictEqual(await askedFor(), []);
+    assert.strictEqual(readLog(), "");
+  });
+});
+
+test("registry: the rcRegistry key wins over rc-always.json, and without the key rc-always.json is used", async () => {
+  const file = path.join(REG_DIR, "r6.json");
+  fs.writeFileSync(file, registry([{ id: A, remote: true }]));
+  setAlways([B]);
+  await withRegistry(file, async () => assert.deepStrictEqual(await askedFor(), [A]));
+  await withRegistry(undefined, async () => assert.deepStrictEqual(await askedFor(), [B]));
+  assert.deepStrictEqual(await askedFor(), [B]); // no accounts.json at all
+  fs.rmSync(ALWAYS, { force: true });
+});
+
+test("registry: a ~/ path in rcRegistry is read from the home folder", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cchome-"));
+  fs.writeFileSync(path.join(home, "sessions.json"), registry([{ id: C, remote: true }]));
+  const real = os.homedir;
+  os.homedir = () => home;
+  try {
+    await withRegistry("~/sessions.json", async () => assert.deepStrictEqual(await askedFor(), [C]));
+  } finally { os.homedir = real; }
+});
+
+test("registry: the old list format of rc-always.json still works", async () => {
+  setAlways([A, B]);
+  assert.deepStrictEqual(await askedFor(), [A, B]);
+  fs.rmSync(ALWAYS, { force: true });
+});

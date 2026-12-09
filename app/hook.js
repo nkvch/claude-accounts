@@ -198,12 +198,17 @@ async function restartPending() {
 // frozen once the app starts quitting (Remote Control goes off as sessions close, that is not the user turning
 // it off), and at the next start exactly those sessions get it back through the app's own switch (__ccRcOn).
 // A session without Remote Control stays without it.
-// Sessions listed in HOME/rc-always.json (written by the user, a JSON list of session ids) are different: they are
-// restored at every start whether or not they were on, and a keeper (rcKeep) turns Remote Control back on whenever
-// one of them is found off while the app runs (a failed restore, a restart onto another subscription). Removing an id
-// from the file is how to stop forcing it on. The keeper never turns Remote Control off and ignores unlisted sessions.
+// The always-on list is different: those sessions are restored at every start whether or not they were on, and a
+// keeper (rcKeep) turns Remote Control back on whenever one of them is found off while the app runs (a failed
+// restore, a restart onto another subscription). Where the list lives: the optional key `rcRegistry` of accounts.json
+// (an absolute or ~-prefixed path), normally the shared sessions registry, {"sessions": [{"id": "local_<uuid>",
+// "remote": true|false, ...}]}; only entries with remote === true are on the list. Without the key it is
+// HOME/rc-always.json (a JSON list of session ids, the older format, also accepted in the registry's place, ids not checked).
+// Taking a session off the list (remote: false, or removing it) is how to stop forcing it on. The keeper never turns
+// Remote Control off and ignores unlisted sessions.
 const RC_FILE = path.join(HOME, "state/rc-live.json");
 const RC_ALWAYS_FILE = path.join(HOME, "rc-always.json");
+const RC_SESSION_ID = /^local_[0-9a-f-]+$/;
 // 30 s: a drop is healed within a minute, and a tick is one cheap list read when nothing is off.
 const RC_KEEP_MS = 30 * 1000;
 const RC_KEEP_MAX_MS = 10 * 60 * 1000;
@@ -229,13 +234,57 @@ function rcReadList(file, say) {
 
 const rcRead = () => rcReadList(RC_FILE, log);
 
+const rcTold = new Set();
+const rcTell = (msg) => {
+  if (rcTold.has(msg)) return;
+  rcTold.add(msg);
+  log(msg);
+};
+
+function rcAlwaysFile() {
+  let key;
+  try { key = JSON.parse(fs.readFileSync(ACCOUNTS, "utf8")).rcRegistry; } catch (e) {
+    if (e.code !== "ENOENT") rcTell(`remote control: cannot read rcRegistry from accounts.json, using ${RC_ALWAYS_FILE}: ${e.message}`);
+    return RC_ALWAYS_FILE;
+  }
+  if (key === undefined) return RC_ALWAYS_FILE;
+  if (typeof key !== "string" || !(path.isAbsolute(key) || key.startsWith("~/"))) {
+    rcTell(`remote control: accounts.json rcRegistry must be an absolute or ~/ path, using ${RC_ALWAYS_FILE}`);
+    return RC_ALWAYS_FILE;
+  }
+  return key.startsWith("~/") ? path.join(os.homedir(), key.slice(2)) : key;
+}
+
 // Read on every check, so an edit applies without restarting the app; each distinct problem is logged once.
-let lastAlwaysProblem;
 function rcAlways() {
-  return rcReadList(RC_ALWAYS_FILE, (msg) => {
-    if (msg === lastAlwaysProblem) return;
-    lastAlwaysProblem = msg;
-    log(msg);
+  const file = rcAlwaysFile();
+  let raw;
+  try { raw = fs.readFileSync(file, "utf8"); } catch (e) {
+    if (e.code !== "ENOENT") rcTell(`remote control: cannot read ${file}: ${e.message}`);
+    return [];
+  }
+  let data;
+  try { data = JSON.parse(raw); } catch (e) {
+    rcTell(`remote control: ${file} unusable, nothing restored from it: ${e.message}`);
+    return [];
+  }
+  let ids;
+  if (Array.isArray(data)) {
+    if (!data.every((x) => typeof x === "string")) {
+      rcTell(`remote control: ${file} unusable, nothing restored from it: not a list of session ids`);
+      return [];
+    }
+    return data;
+  } else if (data && Array.isArray(data.sessions) && data.sessions.every((x) => x && typeof x === "object")) {
+    ids = data.sessions.filter((x) => x.remote === true).map((x) => x.id);
+  } else {
+    rcTell(`remote control: ${file} unusable, nothing restored from it: neither a list of session ids nor {"sessions": [...]}`);
+    return [];
+  }
+  return ids.filter((id) => {
+    if (typeof id === "string" && RC_SESSION_ID.test(id)) return true;
+    rcTell(`remote control: ${file}: ignoring session id ${JSON.stringify(id)}, not local_<uuid>`);
+    return false;
   });
 }
 
@@ -289,7 +338,7 @@ async function rcRestore({ waitMs = RC_WAIT_MS, stepMs = RC_STEP_MS } = {}) {
   }
 }
 
-// Keeps the sessions of rc-always.json on. Per session: archived is skipped until the list changes; a failure is
+// Keeps the sessions of the always-on list on. Per session: archived is skipped until the list changes; a failure is
 // logged once per distinct error and retried with a growing pause (like `retry` in restartPending), so Remote Control
 // returns by itself once the cause (an expired login) is gone.
 const keeper = { busy: false, fails: new Map(), told: new Map(), archived: new Set(), sig: undefined };

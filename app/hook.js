@@ -198,15 +198,23 @@ async function restartPending() {
 // frozen once the app starts quitting (Remote Control goes off as sessions close, that is not the user turning
 // it off), and at the next start exactly those sessions get it back through the app's own switch (__ccRcOn).
 // A session without Remote Control stays without it.
+// Sessions listed in HOME/rc-always.json (written by the user, a JSON list of session ids) are different: they are
+// restored at every start whether or not they were on, and a keeper (rcKeep) turns Remote Control back on whenever
+// one of them is found off while the app runs (a failed restore, a restart onto another subscription). Removing an id
+// from the file is how to stop forcing it on. The keeper never turns Remote Control off and ignores unlisted sessions.
 const RC_FILE = path.join(HOME, "state/rc-live.json");
+const RC_ALWAYS_FILE = path.join(HOME, "rc-always.json");
+// 30 s: a drop is healed within a minute, and a tick is one cheap list read when nothing is off.
+const RC_KEEP_MS = 30 * 1000;
+const RC_KEEP_MAX_MS = 10 * 60 * 1000;
 const RC_WAIT_MS = 3 * 60 * 1000;
 const RC_STEP_MS = 3000;
 const rc = { restored: false, quitting: false, last: undefined };
 
-function rcRead() {
+function rcReadList(file, say) {
   let raw;
-  try { raw = fs.readFileSync(RC_FILE, "utf8"); } catch (e) {
-    if (e.code !== "ENOENT") log(`remote control: cannot read ${RC_FILE}: ${e.message}`);
+  try { raw = fs.readFileSync(file, "utf8"); } catch (e) {
+    if (e.code !== "ENOENT") say(`remote control: cannot read ${file}: ${e.message}`);
     return [];
   }
   try {
@@ -214,9 +222,21 @@ function rcRead() {
     if (!Array.isArray(ids) || !ids.every((x) => typeof x === "string")) throw new Error("not a list of session ids");
     return ids;
   } catch (e) {
-    log(`remote control: ${RC_FILE} unusable, nothing restored: ${e.message}`);
+    say(`remote control: ${file} unusable, nothing restored from it: ${e.message}`);
     return [];
   }
+}
+
+const rcRead = () => rcReadList(RC_FILE, log);
+
+// Read on every check, so an edit applies without restarting the app; each distinct problem is logged once.
+let lastAlwaysProblem;
+function rcAlways() {
+  return rcReadList(RC_ALWAYS_FILE, (msg) => {
+    if (msg === lastAlwaysProblem) return;
+    lastAlwaysProblem = msg;
+    log(msg);
+  });
 }
 
 function rcSnapshot() {
@@ -241,7 +261,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Turns Remote Control back on for the sessions recorded before the restart. The app loads its sessions some
 // time after the hook starts, so a session not found yet (or a switch that fails) is tried again until RC_WAIT_MS.
 async function rcRestore({ waitMs = RC_WAIT_MS, stepMs = RC_STEP_MS } = {}) {
-  const pending = new Map(rcRead().map((sid) => [sid, "the app's switch did not appear"]));
+  const pending = new Map([...new Set([...rcRead(), ...rcAlways()])].map((sid) => [sid, "the app's switch did not appear"]));
   const deadline = Date.now() + waitMs;
   try {
     while (pending.size) {
@@ -266,6 +286,50 @@ async function rcRestore({ waitMs = RC_WAIT_MS, stepMs = RC_STEP_MS } = {}) {
     for (const [sid, why] of pending) log(`remote control not restored for ${sid} after ${Math.round(waitMs / 1000)} s: ${why}`);
   } finally {
     rc.restored = true;
+  }
+}
+
+// Keeps the sessions of rc-always.json on. Per session: archived is skipped until the list changes; a failure is
+// logged once per distinct error and retried with a growing pause (like `retry` in restartPending), so Remote Control
+// returns by itself once the cause (an expired login) is gone.
+const keeper = { busy: false, fails: new Map(), told: new Map(), archived: new Set(), sig: undefined };
+
+async function rcKeep() {
+  if (keeper.busy || !rc.restored || rc.quitting || !globalThis.__ccRcLive || !globalThis.__ccRcOn) return;
+  keeper.busy = true;
+  try {
+    const ids = [...new Set(rcAlways())];
+    const sig = JSON.stringify(ids);
+    if (sig !== keeper.sig) { keeper.sig = sig; keeper.archived.clear(); }
+    const on = new Set(globalThis.__ccRcLive());
+    for (const sid of ids) {
+      if (rc.quitting) return;
+      if (on.has(sid)) { keeper.fails.delete(sid); keeper.told.delete(sid); continue; }
+      if (keeper.archived.has(sid)) continue;
+      const wait = keeper.fails.get(sid);
+      if (wait && Date.now() < wait.until) continue;
+      let r;
+      try { r = await globalThis.__ccRcOn(sid); } catch (e) { r = { ok: false, error: e && e.message }; }
+      if (r && r.ok) {
+        keeper.fails.delete(sid);
+        keeper.told.delete(sid);
+        log(`remote control back on for ${sid} (always list)`);
+      } else if (r && r.error === "archived") {
+        keeper.archived.add(sid);
+        log(`remote control not kept for ${sid}: the session is archived`);
+      } else {
+        const error = (r && r.error) || "no answer";
+        const fails = (wait ? wait.fails : 0) + 1;
+        const delay = Math.min(RC_KEEP_MS * 2 ** (fails - 1), RC_KEEP_MAX_MS);
+        keeper.fails.set(sid, { fails, until: Date.now() + delay });
+        if (keeper.told.get(sid) !== error) {
+          keeper.told.set(sid, error);
+          log(`remote control not kept for ${sid} (always list), trying again later: ${error}`);
+        }
+      }
+    }
+  } finally {
+    keeper.busy = false;
   }
 }
 
@@ -337,6 +401,7 @@ function start() {
     const { app } = require("electron");
     app.on("before-quit", rcQuit);
     app.whenReady().then(() => rcRestore()).catch((e) => log(`remote control restore: ${e && e.stack}`));
+    setInterval(() => rcKeep().catch((e) => log(`remote control keeper: ${e && e.stack}`)), RC_KEEP_MS).unref?.();
   } catch (e) {
     log(`remote control setup: ${e.message}`);
   }
@@ -379,6 +444,8 @@ exports.sayPending = sayPending;
 exports.rcSnapshot = rcSnapshot;
 exports.rcQuit = rcQuit;
 exports.rcState = rc;
+exports.rcKeep = rcKeep;
+exports.rcKeeper = keeper;
 
 if (process.type === "browser") start();
 else log(`hook not started: process.type is ${process.type}, not the Electron main process`);

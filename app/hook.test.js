@@ -191,6 +191,164 @@ test("remote control: an archived session is not retried", async () => {
   assert.strictEqual(calls, 1);
 });
 
+const ALWAYS = path.join(HOME, "rc-always.json");
+const setAlways = (ids) => fs.writeFileSync(ALWAYS, JSON.stringify(ids));
+// App running after its start restore: the keeper's own state is fresh.
+const appRunning = ({ live = [], on }) => {
+  appStart({ live, on });
+  hook.rcState.restored = true;
+  hook.rcKeeper.fails.clear();
+  hook.rcKeeper.told.clear();
+  hook.rcKeeper.archived.clear();
+  hook.rcKeeper.sig = undefined;
+};
+const withClock = async (fn) => {
+  const real = Date.now;
+  let t = real();
+  Date.now = () => t;
+  try { await fn((ms) => { t += ms; }); } finally { Date.now = real; }
+};
+
+test("remote control always list: a listed session that is off gets it turned on", async () => {
+  setAlways(["local_a"]);
+  const asked = [];
+  appRunning({ live: [], on: async (sid) => { asked.push(sid); return { ok: true }; } });
+  await hook.rcKeep();
+  assert.deepStrictEqual(asked, ["local_a"]);
+  assert.match(readLog(), /remote control back on for local_a \(always list\)/);
+});
+
+test("remote control always list: a listed session that is already on is not touched, an unlisted one never", async () => {
+  setAlways(["local_a"]);
+  const asked = [];
+  appRunning({ live: ["local_a"], on: async (sid) => { asked.push(sid); return { ok: true }; } });
+  globalThis.__ccRcLive = () => ["local_a"]; // local_other is off and not listed
+  await hook.rcKeep();
+  assert.deepStrictEqual(asked, []);
+});
+
+test("remote control always list: no file means nothing is touched and nothing is logged", async () => {
+  fs.rmSync(ALWAYS, { force: true });
+  const asked = [];
+  appRunning({ live: [], on: async (sid) => { asked.push(sid); return { ok: true }; } });
+  await hook.rcKeep();
+  assert.deepStrictEqual(asked, []);
+  assert.strictEqual(readLog(), "");
+});
+
+test("remote control always list: an unusable file is logged once and treated as empty", async () => {
+  fs.writeFileSync(ALWAYS, '{"not":"a list"}');
+  const asked = [];
+  appRunning({ live: [], on: async (sid) => { asked.push(sid); return { ok: true }; } });
+  await hook.rcKeep();
+  await hook.rcKeep();
+  assert.deepStrictEqual(asked, []);
+  assert.strictEqual(readLog().match(/unusable/g).length, 1);
+});
+
+test("remote control always list: an edit of the file applies without a restart", async () => {
+  setAlways([]);
+  const asked = [];
+  appRunning({ live: [], on: async (sid) => { asked.push(sid); return { ok: true }; } });
+  await hook.rcKeep();
+  setAlways(["local_new"]);
+  await hook.rcKeep();
+  assert.deepStrictEqual(asked, ["local_new"]);
+});
+
+test("remote control always list: an archived session is not retried until the list changes", async () => {
+  setAlways(["local_arch"]);
+  let calls = 0;
+  appRunning({ live: [], on: async () => { calls++; return { ok: false, error: "archived" }; } });
+  await hook.rcKeep();
+  await hook.rcKeep();
+  await hook.rcKeep();
+  assert.strictEqual(calls, 1);
+  setAlways(["local_arch", "local_b"]);
+  await hook.rcKeep();
+  assert.strictEqual(calls, 3); // both are asked once more after the edit
+});
+
+test("remote control always list: a failing session is retried after a pause, not every tick, and logged once", async () => {
+  setAlways(["local_f"]);
+  let calls = 0;
+  let ok = false;
+  appRunning({ live: [], on: async () => { calls++; return ok ? { ok: true } : { ok: false, error: "Claude.ai login expired" }; } });
+  await withClock(async (advance) => {
+    await hook.rcKeep();
+    await hook.rcKeep(); // the next tick: still waiting
+    assert.strictEqual(calls, 1);
+    advance(10 * 1000);
+    await hook.rcKeep();
+    assert.strictEqual(calls, 1);
+    advance(10 * 60 * 1000);
+    await hook.rcKeep(); // pause is over: tried again, same error
+    assert.strictEqual(calls, 2);
+    assert.strictEqual(readLog().match(/login expired/g).length, 1);
+    advance(10 * 60 * 1000 + 1); // the pause never grows past the cap
+    ok = true; // the user logged in again
+    await hook.rcKeep();
+    assert.strictEqual(calls, 3);
+    assert.match(readLog(), /back on for local_f \(always list\)/);
+  });
+});
+
+test("remote control always list: the pause grows with every failure", async () => {
+  setAlways(["local_g"]);
+  let calls = 0;
+  appRunning({ live: [], on: async () => { calls++; return { ok: false, error: "x" }; } });
+  await withClock(async (advance) => {
+    await hook.rcKeep(); // 1st failure
+    advance(31 * 1000);
+    await hook.rcKeep(); // 2nd failure, the pause doubled
+    assert.strictEqual(calls, 2);
+    advance(31 * 1000);
+    await hook.rcKeep();
+    assert.strictEqual(calls, 2);
+  });
+});
+
+test("remote control always list: however long it keeps failing, it is tried again within ten minutes", async () => {
+  setAlways(["local_h"]);
+  let calls = 0;
+  appRunning({ live: [], on: async () => { calls++; return { ok: false, error: "x" }; } });
+  await withClock(async (advance) => {
+    for (let i = 0; i < 8; i++) { await hook.rcKeep(); advance(60 * 60 * 1000); }
+    const before = calls;
+    await hook.rcKeep(); // the 9th failure
+    advance(10 * 60 * 1000 + 1);
+    await hook.rcKeep();
+    assert.strictEqual(calls, before + 2);
+  });
+});
+
+test("remote control always list: runs do not overlap and do not run while the app quits", async () => {
+  setAlways(["local_a"]);
+  let calls = 0;
+  let release;
+  appRunning({ live: [], on: () => { calls++; return new Promise((r) => { release = () => r({ ok: true }); }); } });
+  const first = hook.rcKeep();
+  await hook.rcKeep(); // overlapping tick returns at once
+  assert.strictEqual(calls, 1);
+  release();
+  await first;
+  hook.rcKeeper.fails.clear();
+  hook.rcState.quitting = true;
+  await hook.rcKeep();
+  assert.strictEqual(calls, 1);
+});
+
+test("remote control: restore at start covers the union of the live list and the always list", async () => {
+  fs.rmSync(RC_FILE, { force: true });
+  await runApp(["local_live", "local_both"]);
+  hook.rcQuit();
+  setAlways(["local_both", "local_always"]);
+  const asked = [];
+  appStart({ on: async (sid) => { asked.push(sid); return { ok: true }; } });
+  await hook.rcRestore({ waitMs: 0 });
+  assert.deepStrictEqual(asked.sort(), ["local_always", "local_both", "local_live"]);
+});
+
 const SAY = path.join(HOME, "state/say");
 const sayRequest = (id, body, mode = 0o600) => {
   fs.mkdirSync(SAY, { recursive: true });

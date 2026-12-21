@@ -2,7 +2,7 @@
 // subscription (see hook.js). Usage: node patch.js "/path/to/Claude copy.app"
 // Every edit must match exactly once; otherwise exit non-zero and touch nothing.
 const asar = require("@electron/asar");
-const { patchIdle, patchIdleRemoteChange } = require("./idle.js");
+const { patchIdleDefault, patchIdleConfig, patchIdleRemoteChange } = require("./idle.js");
 const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
@@ -91,8 +91,8 @@ s = once(s, /spawnToken:([\w$]+)\.CLAUDE_CODE_OAUTH_TOKEN,everyday:!1\}/,
 s = once(s, new RegExp(`getHostAuthToken:([\\w$]+\\.[\\w$]+)\\(\\{spawnEnv:${ENV.replace(/\$/g, "\\$")},`),
   `getHostAuthToken:globalThis.__ccAcctOv?.(${SID})?void 0:$1({spawnEnv:${ENV},`, "host auth");
 // One Code session folder for every login, so switching account hides nothing.
-s = once(s, /getStorageDir\(\)\{return!this\.currentAccountId\|\|!this\.currentOrgId\?null:\(0,([\w$]+)\.join\)\(this\.userDataPath,this\.baseDir,this\.currentAccountId,this\.currentOrgId\)\}/,
-  "getStorageDir(){return!this.currentAccountId||!this.currentOrgId?null:(0,$1.join)(this.userDataPath,this.baseDir,...(globalThis.__ccStore?.()??[this.currentAccountId,this.currentOrgId]))}", "session store");
+s = once(s, /getStorageDir\(\)\{return!this\.deps\.state\.currentAccountId\|\|!this\.deps\.state\.currentOrgId\?null:\(0,([\w$]+)\.join\)\(this\.deps\.userDataPath\(\),this\.deps\.baseDir\(\),this\.deps\.state\.currentAccountId,this\.deps\.state\.currentOrgId\)\}/,
+  "getStorageDir(){return!this.deps.state.currentAccountId||!this.deps.state.currentOrgId?null:(0,$1.join)(this.deps.userDataPath(),this.deps.baseDir(),...(globalThis.__ccStore?.()??[this.deps.state.currentAccountId,this.deps.state.currentOrgId]))}", "session store");
 // The app's own quiet restart of a session's process (used to apply a new output style:
 // waits until the session is idle, keeps typed input, no "interrupted" notice). Exposed so a
 // switch of subscription restarts the session onto it (hook.js restartPending).
@@ -116,8 +116,10 @@ if (mgrFile === spawnFile) s = m; else fs.writeFileSync(mgrFile, m);
 fs.writeFileSync(spawnFile, s);
 
 // 2b. Pause idle normal sessions after 30 minutes (the server flag says never), except with Remote Control on.
-const idleFile = pickOne(chunks, (f) => /unattended:[^{}]*?\([\w$]+,[\w$]+\.held\)[^{}]*?unused:/.test(read(f)), "idle timeout chunk");
-fs.writeFileSync(idleFile, patchIdle(fs.readFileSync(idleFile, "utf8"), once));
+const idleDefaultFile = pickOne(chunks, (f) => /function [\w$]+\(([\w$]+)\)\{if\(\1\.unused\)\{[^{}]*\}if\(\1\.unattended\)return/.test(read(f)), "idle default chunk");
+fs.writeFileSync(idleDefaultFile, patchIdleDefault(fs.readFileSync(idleDefaultFile, "utf8"), once));
+const idleConfigFile = pickOne(chunks, (f) => /idleTimeoutMs:[\w$]+=>\{let [\w$]+=[\w$]+===void 0\?void 0:[\w$]+\.held\(/.test(read(f)), "idle config chunk");
+fs.writeFileSync(idleConfigFile, patchIdleConfig(fs.readFileSync(idleConfigFile, "utf8"), once));
 
 // 2c. Remote Control switched on later takes the idle timer off the session; switched off arms it again.
 const rcFile = pickOne(chunks, (f) => /emitSessionUpdated\([\w$]+\)\{this\.sessionUpdates\.announce\(/.test(read(f)), "session update chunk");

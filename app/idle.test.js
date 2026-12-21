@@ -2,28 +2,39 @@ const { test } = require("node:test");
 const assert = require("node:assert");
 const fs = require("fs");
 const path = require("path");
-const { patchIdle } = require("./idle.js");
+const { patchIdleDefault, patchIdleConfig, IDLE_MS } = require("./idle.js");
 
-// Real fragment of the app's bundle (7.37095.0): the idle timeout of Code sessions.
-const FRAGMENT = fs.readFileSync(path.join(__dirname, "fixtures/idle-fragment.js"), "utf8");
+// Real fragments of the app's bundle (19.39161.4): the default idle timeout function (one chunk) and the
+// session config that calls it (another chunk).
+const DEFAULT = fs.readFileSync(path.join(__dirname, "fixtures/idle-default-fragment.js"), "utf8");
+const CONFIG = fs.readFileSync(path.join(__dirname, "fixtures/idle-config-fragment.js"), "utf8");
+const patchIdle = (d, c) => [patchIdleDefault(d, once), patchIdleConfig(c, once)];
 const once = (src, re, replace, what) => {
   const hits = src.match(new RegExp(re.source, "g"));
   if (!hits || hits.length !== 1) throw new Error(`${what}: expected 1 match, got ${hits ? hits.length : 0}`);
   return src.replace(re, replace);
 };
 
-// Runs the (patched) fragment with stubs for the app's helpers; returns idleTimeoutMs(sessionId).
-function timeoutFor(src, { flag, session }) {
+// Stubs for the app's helpers the fragments call; `t` is passed in, Pit is wired to the default-timeout function itself.
+function appStubs({ flag }) {
+  return `const _g=(id)=>id==="4041267332"?${JSON.stringify(flag)}:null;
+    const Ci={S:(e)=>!!e.scheduledTaskId&&!e.scheduledRunContinued&&!!e.remoteControlAutoEnabled&&!e.remoteControlUserToggled};
+    const Jh=()=>!1;
+    t.Pit=DYa;`;
+}
+
+// Runs the (patched) fragments; returns idleTimeoutMs(sessionId).
+function timeoutFor([def, cfg], { flag, session }) {
   let config;
-  const t = { IPt: () => flag, I0: (id, held) => held(id)?.scheduledTaskId !== undefined };
-  const Jt = { H: function (c) { config = c; return { getState: () => ({ unused: false }) }; } };
-  const manager = { held: (id) => (session ? { ...session } : undefined) };
-  new Function("t", "Jt", "manager", `${src}\nreturn i1(manager);`)(t, Jt, manager);
+  const X = { yt: function (c) { config = c; return { getState: () => ({ unused: false }) }; }, xt: () => false };
+  const manager = { held: () => (session ? { ...session } : undefined) };
+  const t = { lb: (id, held) => held(id)?.scheduledTaskId !== undefined, Mrt: () => false, Ztt: () => false, utn() {} };
+  new Function("t", "X", "manager", `${def}\n${cfg}\n${appStubs({ flag })}\nreturn qxe(manager);`)(t, X, manager);
   return config.idleTimeoutMs("local_1");
 }
 
-const patched = patchIdle(FRAGMENT, once);
-const MIN30 = 1800000;
+const patched = patchIdle(DEFAULT, CONFIG);
+const MIN30 = IDLE_MS;
 
 test("normal session: 30 minutes when the server flag gives none", () => {
   assert.strictEqual(timeoutFor(patched, { flag: 0, session: {} }), MIN30);
@@ -43,17 +54,23 @@ test("scheduled session keeps the app's own 15 minutes", () => {
   assert.strictEqual(timeoutFor(patched, { flag: 0, session: { scheduledTaskId: "x" } }), 900000);
 });
 
+test("scheduled session with automatic Remote Control keeps the app's own 1 hour", () => {
+  assert.strictEqual(timeoutFor(patched, { flag: 0, session: { scheduledTaskId: "x", remoteControlEnabled: true, remoteControlAutoEnabled: true } }), 36e5);
+});
+
 test("a positive server value wins over the 30 minutes", () => {
   assert.strictEqual(timeoutFor(patched, { flag: 600000, session: {} }), 600000);
 });
 
 test("unpatched fragment gives no timer (the test harness is not trivially true)", () => {
-  assert.strictEqual(timeoutFor(FRAGMENT, { flag: 0, session: {} }), 0);
+  assert.strictEqual(timeoutFor([DEFAULT, CONFIG], { flag: 0, session: {} }), 0);
 });
 
 test("patch refuses a bundle whose structure changed", () => {
-  assert.throws(() => patchIdle(FRAGMENT.replace("unused:", "idle:"), once));
-  assert.throws(() => patchIdle(FRAGMENT.replace("Number.isNaN", "isNaN"), once));
+  assert.throws(() => patchIdleDefault(DEFAULT.replace("if(e.unattended)", "if(e.attended)"), once));
+  assert.throws(() => patchIdleDefault(DEFAULT.replace("Number.isNaN", "isNaN"), once));
+  assert.throws(() => patchIdleConfig(CONFIG.replace("unused:a,", "unusedx:a,"), once));
+  assert.throws(() => patchIdleConfig(CONFIG.replace(".held(n)", ".get(n)"), once));
 });
 
 // Remote Control switched on or off after the idle timer was armed (real WarmLifecycle class and
@@ -65,14 +82,15 @@ const { patchIdleRemoteChange } = require("./idle.js");
 function scene(rcPatch) {
   const timers = new Set();
   const log = { debug() {}, info() {}, warn() {}, error() {} };
-  const t = { IPt: () => 0, I0: () => false, OZt: log, VPt: () => false, ylt() {} };
+  const t = { lb: () => false, Mrt: () => false, Ztt: () => false, OZt: log, VPt: () => false, utn() {} };
   const h = { n() {}, r() {}, c() {} };
   const session = { sessionId: "local_1", isRunning: false };
   const held = { local_1: session };
   const fakeSetTimeout = (fn, ms) => { const id = { fn, ms }; timers.add(id); return id; };
   const fakeClearTimeout = (id) => { timers.delete(id); };
   const manager = (rcPatch ? patchIdleRemoteChange(MANAGER, once) : MANAGER);
-  const src = `${WARM}\nvar Jt={H:Ve};${patchIdle(FRAGMENT, once)}\n${manager}\nreturn M;`;
+  const [def, cfg] = patchIdle(DEFAULT, CONFIG);
+  const src = `${WARM}\nvar X={yt:Ve,xt:()=>!1};${def}\n${cfg}\n${appStubs({ flag: 0 })}\nvar i1=qxe;${manager}\nreturn M;`;
   const M = new Function("t", "h", "setTimeout", "clearTimeout", src)(t, h, fakeSetTimeout, fakeClearTimeout);
   const m = new M();
   m.held = (id) => held[id];

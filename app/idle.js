@@ -2,15 +2,20 @@
 // gives no timeout of its own; a session with Remote Control on is never paused. See patch.js.
 const IDLE_MS = 30 * 60 * 1000;
 
-function patchIdle(src, once) {
-  // r1(e): the server flag's "not a positive number" branch returns 0 (no timer). Make it 30 min for a
-  // session that is not marked `remote`; a positive server value is left as it is.
-  src = once(src, /(function [\w$]+\(([\w$]+)\)\{if\(\2\.unused\)return [\w$]+;if\(\2\.unattended\)return [\w$]+;let ([\w$]+)=[\w$]+\.[\w$]+\("\d+",null\);return typeof \3!="number"\|\|Number\.isNaN\(\3\)\|\|\3<=0\?)0(:)/,
+// The app keeps the default-timeout function and the session config in different chunks, so the patch is
+// two functions, one per chunk (patch.js step 2b).
+function patchIdleDefault(src, once) {
+  // The default-timeout function: the server flag's "not a positive number" branch returns 0 (no timer).
+  // Make it 30 min for a session that is not marked `remote`; a positive server value is left as it is.
+  return once(src, /(function [\w$]+\(([\w$]+)\)\{if\(\2\.unused\)\{[^{}]*\}if\(\2\.unattended\)return [\w$]+;let ([\w$]+)=(?:[\w$]+\.)?[\w$]+\("\d+",null\);return typeof \3!="number"\|\|Number\.isNaN\(\3\)\|\|\3<=0\?)0(:)/,
     (m, head, e, n, colon) => `${head}(${e}.remote?0:${IDLE_MS})${colon}`, "idle timeout default");
-  // i1(e): tell r1 whether the live session has Remote Control on (or is switching it on).
-  src = once(src, /(idleTimeoutMs:([\w$]+)=>[\w$]+\(\{unattended:[^{}]*?\([\w$]+,([\w$]+\.held)\)[^{}]*?unused:[^{}]*?===!0)\}\)/,
-    (m, head, r, held) => `${head},remote:${r}!==void 0&&(${held}(${r})?.remoteControlEnabled===!0||${held}(${r})?.remoteControlConnecting===!0)})`, "idle remote control");
-  return src;
+}
+
+function patchIdleConfig(src, once) {
+  // The config's idleTimeoutMs: tell the default-timeout function whether the live session has Remote
+  // Control on (or is switching it on). `held` is the session already looked up there.
+  return once(src, /(idleTimeoutMs:([\w$]+)=>\{let ([\w$]+)=\2===void 0\?void 0:[\w$]+\.held\(\2\),([\w$]+)=[^{}]*?;return[^{}]*?\{unattended:[^{}]*?unused:\4)(,startsOnIntent:)/,
+    (m, head, r, held, unused, tail) => `${head},remote:${held}?.remoteControlEnabled===!0||${held}?.remoteControlConnecting===!0${tail}`, "idle remote control");
 }
 
 // Every change of a session's Remote Control state ends in the session manager's emitSessionUpdated.
@@ -24,5 +29,7 @@ function patchIdleRemoteChange(src, once) {
     "idle remote control change");
 }
 
-exports.patchIdle = patchIdle;
+exports.patchIdleDefault = patchIdleDefault;
+exports.patchIdleConfig = patchIdleConfig;
 exports.patchIdleRemoteChange = patchIdleRemoteChange;
+exports.IDLE_MS = IDLE_MS;

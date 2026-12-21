@@ -6,7 +6,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-mkdir "$TMP/bin" "$TMP/tmpdir" "$TMP/got"
+mkdir "$TMP/bin" "$TMP/tmpdir" "$TMP/got" "$TMP/cwd"
 
 # Fake hs: pulls FN("DIR") out of -c, refuses a DIR Lua would refuse, moves the files to got/.
 cat > "$TMP/bin/hs" <<'FAKE'
@@ -26,6 +26,7 @@ for n in key title body argv session return; do
 done
 rmdir "$dir"
 [ -z "${FAKE_HS_FAIL:-}" ] || exit 1
+echo "${FAKE_HS_ANSWER:-true}"  # what the real hs prints for the function's return value
 FAKE
 chmod +x "$TMP/bin/hs"
 
@@ -36,7 +37,7 @@ run() {  # run ARGS... ; sets OUT (stdout+stderr), RC, ELAPSED
   rm -rf "$TMP/got"; mkdir "$TMP/got"
   local t0=$SECONDS
   set +e
-  OUT=$(PATH="$TMP/bin:$PATH" GOT="$TMP/got" TMPDIR="$TMP/tmpdir" "$HERE/user-browser-notify" "$@" 2>&1)
+  OUT=$(cd "$TMP/cwd" && PATH="$TMP/bin:$PATH" GOT="$TMP/got" TMPDIR="$TMP/tmpdir" "$HERE/user-browser-notify" "$@" 2>&1)
   RC=$?
   set -e
   ELAPSED=$((SECONDS - t0))
@@ -85,7 +86,7 @@ show "lua injection"   k6 '"); os.execute("x"); ("' '\"); os.execute("x"); --'
 show "cyrillic"        k7 "Тест" "Залогинься в mBank"
 show "empty body"      k8 "T" ""
 show "odd key"         'approval:req-1/tab 3' "T" "B"
-[ ! -e pwned ] && [ ! -e x ] && ok "nothing executed" || fail "nothing executed"
+[ -z "$(ls -A "$TMP/cwd")" ] && ok "nothing executed" || fail "nothing executed" "$(ls -A "$TMP/cwd")"
 
 dismiss() {  # dismiss NAME EXPECTED_RETURN ARGS...
   local name=$1 want=$2; shift 2
@@ -109,6 +110,15 @@ export FAKE_HS_FAIL=1
 run show k1 T B /bin/true
 { [ "$RC" != 0 ] && [ -z "$(ls -A "$TMP/tmpdir")" ]; } && ok "hs failure: nonzero, no dir left" || fail "hs failure" "rc=$RC"
 unset FAKE_HS_FAIL
+
+# Hammerspoon ran but refused the request (the function returned false): the caller must hear it.
+export FAKE_HS_ANSWER=false
+run show k1 T B /bin/true
+{ [ "$RC" != 0 ] && [ -n "$OUT" ] && [ -z "$(ls -A "$TMP/tmpdir")" ]; } && ok "show refused by hs: nonzero with a message" || fail "show refused by hs" "rc=$RC out=$OUT"
+run dismiss k1
+{ [ "$RC" != 0 ] && [ -n "$OUT" ]; } && ok "dismiss refused by hs: nonzero with a message" || fail "dismiss refused by hs" "rc=$RC out=$OUT"
+case "$OUT" in *"$TOKEN"*) fail "refusal message leaks nothing" ;; esac
+unset FAKE_HS_ANSWER
 
 run bogus; [ "$RC" = 2 ] && ok "unknown command refused" || fail "unknown command refused"
 run show k T B; [ "$RC" = 2 ] && ok "show without click command refused" || fail "show without click command refused"

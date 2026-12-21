@@ -20,6 +20,7 @@ if not cfg.get("sessionStore") or not cfg.get("mergeFrom"):
 store = os.path.join(ROOT, cfg["sessionStore"])
 merged_path = os.environ.get("CC_MERGED_JSON") or os.path.join(config.STATE, "merged.json")
 os.makedirs(os.path.dirname(merged_path), exist_ok=True)
+os.makedirs(store, exist_ok=True)
 merged = json.load(open(merged_path)) if os.path.exists(merged_path) else {}
 
 copied = 0
@@ -46,6 +47,6 @@ for src_rel, label in cfg.get("mergeFrom", {}).items():
             if not os.path.exists(os.path.join(wi_dst, name)):
                 shutil.copy2(os.path.join(wi_src, name), os.path.join(wi_dst, name))
 
-json.dump(merged, open(merged_path, "w"), indent=1)
+config.write_atomic(merged_path, json.dumps(merged, indent=1))
 print(f"merged: copied {copied} session(s); " + ", ".join(f"{k}={len(v)}" for k, v in merged.items()))
 sys.exit(0)

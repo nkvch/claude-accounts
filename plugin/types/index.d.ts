@@ -5,9 +5,12 @@ export type Probe = {
   fiveReset?: number | null
   sevenReset?: number | null
   error?: string
+  detail?: string
   unknown?: boolean
   status?: string
   at?: number
+  // With `error`: when the numbers above were last good (a failed check keeps them).
+  okAt?: number
 }
 
 declare module 'claude-code' {

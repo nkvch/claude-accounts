@@ -4,6 +4,7 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const crypto = require("crypto");
 
 // Code lives here; the user's accounts, tokens and state live in HOME (~/.claude-accounts).
 const DIR = __dirname;
@@ -27,28 +28,105 @@ const DESKTOP_IDENTITY = [
 ];
 
 function log(msg) {
-  try { fs.mkdirSync(path.dirname(LOG), { recursive: true }); fs.appendFileSync(LOG, `${new Date().toISOString()} ${msg}\n`); } catch {}
+  try {
+    fs.mkdirSync(path.dirname(LOG), { recursive: true });
+    const fd = fs.openSync(LOG, "a", 0o600);
+    try { fs.fchmodSync(fd, 0o600); fs.writeSync(fd, `${new Date().toISOString()} ${msg}\n`); } finally { fs.closeSync(fd); }
+  } catch {}
 }
 
 function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; }
 }
 
-function config() {
-  return readJson(path.join(HOME, "accounts.json"), { accounts: {}, rules: [] });
+// Like readJson, but tells "not there" ({ missing }) from "there and broken" ({ broken }).
+function readObject(file) {
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch (e) { return e.code === "ENOENT" ? { missing: true } : { broken: e.message }; }
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? { value: v } : { broken: "top level is not an object" };
+  } catch (e) { return { broken: e.message }; }
 }
 
-// Tokens sit in a dotenv file: accounts.json `envFile`, or HOME/tokens.env.
+// Write next to the target and rename over it, so a reader never sees half a file and a crash
+// never leaves it truncated. Without `mode` it keeps the mode of the file it replaces (a symlink is
+// followed), 600 for a new file; an explicit `mode` wins. The temp file is created exclusively under a random name.
+function writeAtomic(file, text, mode) {
+  let target = file;
+  try { target = fs.realpathSync(file); if (mode === undefined) mode = fs.statSync(target).mode & 0o7777; } catch {}
+  if (mode === undefined) mode = 0o600;
+  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${crypto.randomBytes(8).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(tmp, text, { mode, flag: "wx" });
+    fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, target);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw e;
+  }
+}
+
+// A broken accounts.json still reads as "no accounts" (every session then runs on the desktop
+// login), but it is said out loud, once per version of the file. The marker lives on globalThis
+// because hook.js loads this file afresh on every call.
+function config() {
+  const file = path.join(HOME, "accounts.json");
+  const r = readObject(file);
+  if (r.missing) return { accounts: {}, rules: [] };
+  if (!r.broken) { globalThis.__ccAcctsBroken = undefined; return r.value; }
+  let sig = r.broken;
+  try { const st = fs.statSync(file); sig = `${st.mtimeMs}:${st.size}`; } catch {}
+  if (globalThis.__ccAcctsBroken !== sig) {
+    globalThis.__ccAcctsBroken = sig;
+    log(`accounts.json is unreadable (${r.broken}); every session runs on the desktop login until it is fixed`);
+  }
+  return { accounts: {}, rules: [] };
+}
+
+// Tokens sit in HOME/tokens.enc, encrypted by the main process (hook.js, Electron's safeStorage):
+// only the app can read them. A setup that names an `envFile` in accounts.json keeps its own dotenv file.
 function envFile() {
   const f = config().envFile;
-  return f ? path.resolve(f.replace(/^~/, os.homedir())) : path.join(HOME, "tokens.env");
+  return f ? path.resolve(f.replace(/^~/, os.homedir())) : undefined;
+}
+
+function dotenvValue(file, key) {
+  try {
+    const line = fs.readFileSync(file, "utf8").split("\n").find((l) => l.startsWith(key + "="));
+    return line ? line.slice(key.length + 1).trim().replace(/^["']|["']$/g, "") : undefined;
+  } catch { return undefined; }
+}
+
+// A token that cannot be read is undefined (the session then goes where a session without a token
+// goes), and said once per distinct problem; never a fall back to a plain file.
+const told = new Set();
+function tokenProblem(msg) {
+  if (told.has(msg)) return;
+  told.add(msg);
+  log(`TOKEN NOT READABLE: ${msg}`);
 }
 
 function envValue(key) {
+  const file = envFile();
+  if (file) return dotenvValue(file, key);
+  const r = readObject(path.join(HOME, "tokens.enc"));
+  // An app built before tokens.enc existed is still running (no decryption in it, nothing migrated):
+  // tokens.env is where the tokens are until the rebuilt app moves them, so chats keep their subscription.
+  if (r.missing && typeof globalThis.__ccDecrypt !== "function") return dotenvValue(path.join(HOME, "tokens.env"), key);
+  if (r.missing) return undefined;
+  if (r.broken) { tokenProblem(`tokens.enc is unreadable (${r.broken})`); return undefined; }
+  const cipher = r.value[key];
+  if (typeof cipher !== "string") return undefined;
+  if (typeof globalThis.__ccDecrypt !== "function") { tokenProblem("no decryption here (not the app's main process)"); return undefined; }
   try {
-    const line = fs.readFileSync(envFile(), "utf8").split("\n").find((l) => l.startsWith(key + "="));
-    return line ? line.slice(key.length + 1).trim().replace(/^["']|["']$/g, "") : undefined;
-  } catch { return undefined; }
+    const token = globalThis.__ccDecrypt(cipher) || undefined;
+    if (token) told.clear(); // it works again: a later failure is news
+    return token;
+  } catch (e) {
+    tokenProblem(`${key} cannot be decrypted: ${e.message}`);
+    return undefined;
+  }
 }
 
 function record(cfg, sessionId) {
@@ -57,8 +135,12 @@ function record(cfg, sessionId) {
   return readJson(path.join(root, cfg.sessionStore, `${sessionId}.json`), undefined);
 }
 
+// A broken overrides.json is left alone: rewriting it from {} would wipe every other session's choice.
 function remember(sessionId, name) {
-  try { fs.writeFileSync(OVERRIDES, JSON.stringify({ ...readJson(OVERRIDES, {}), [sessionId]: name }, null, 1)); } catch {}
+  const cur = readObject(OVERRIDES);
+  if (cur.broken) { log(`overrides.json is unreadable (${cur.broken}); not remembering ${sessionId} -> ${name}, file left as it is`); return; }
+  try { writeAtomic(OVERRIDES, JSON.stringify({ ...(cur.value || {}), [sessionId]: name }, null, 1)); }
+  catch (e) { log(`overrides.json: cannot save ${sessionId} -> ${name}: ${e.message}`); }
 }
 
 // Unused weekly limit per hour left until the weekly reset, in Pro-weeks (the plan's `proX`
@@ -117,6 +199,14 @@ function pick(state, cfg, sessionId, cwd) {
   return { name: "default", why: "default" };
 }
 
+// The desktop login's own token, as it shows up in a session's env. A subscription's token is never taken for it.
+exports.noteDesktopToken = (state, token) => {
+  if (!token) return token;
+  const ours = Object.values(config().accounts || {}).map((a) => a?.tokenKey && envValue(a.tokenKey)).filter(Boolean);
+  if (!ours.includes(token)) state.desktopToken = token;
+  return token;
+};
+
 // Called right after the session env is built; mutates env.
 exports.acct = (state, sessionId, cwd, env) => {
   // Where the code and the config are, for the session's own tools (`acct`, the Subscriptions pane).
@@ -126,8 +216,7 @@ exports.acct = (state, sessionId, cwd, env) => {
   // environment (Claude started from a shell of a Code session), not from this session's pick.
   delete env.CC_ACCOUNT;
   const cfg = config();
-  const ours = Object.values(cfg.accounts || {}).map((a) => a?.tokenKey && envValue(a.tokenKey)).filter(Boolean);
-  if (env.CLAUDE_CODE_OAUTH_TOKEN && !ours.includes(env.CLAUDE_CODE_OAUTH_TOKEN)) state.desktopToken = env.CLAUDE_CODE_OAUTH_TOKEN;
+  exports.noteDesktopToken(state, env.CLAUDE_CODE_OAUTH_TOKEN);
   let { name, why } = pick(state, cfg, sessionId, cwd);
   (state.wanted ??= new Map()).set(sessionId, name);
   // A subscription whose last check failed (e.g. its org turned Claude Code off) would only
@@ -158,7 +247,20 @@ exports.acct = (state, sessionId, cwd, env) => {
 };
 
 // One 1-token Haiku call per subscription; the numbers come from its rate-limit headers.
+// A request that never got an answer (no network, DNS, reset, timeout) is tried again after a
+// pause; an answer from the server, even an error, is final.
+const PROBE_TIMEOUT_MS = 8000;
+const PROBE_RETRY_MS = [2000, 5000];
 async function probe(token) {
+  let r = await probeOnce(token);
+  for (let i = 0; i < PROBE_RETRY_MS.length && r.error && !r.http; i++) {
+    await new Promise((done) => setTimeout(done, PROBE_RETRY_MS[i]));
+    r = await probeOnce(token);
+  }
+  return r;
+}
+
+async function probeOnce(token) {
   try {
     const r = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
@@ -171,7 +273,7 @@ async function probe(token) {
         system: "You are Claude Code, Anthropic's official CLI for Claude.",
         messages: [{ role: "user", content: "hi" }],
       }),
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     });
     const h = (k) => r.headers.get(`anthropic-ratelimit-unified-${k}`);
     // Ultra plans have no 5-hour window: they answer with the weekly headers only (five = null).
@@ -179,7 +281,7 @@ async function probe(token) {
     if (r.ok && !h("7d-utilization")) return { unknown: true, status: "allowed", at: Date.now() };
     if (!h("7d-utilization")) {
       const body = await r.json().catch(() => ({}));
-      return { error: body.error?.details?.error_code || `HTTP ${r.status}`, at: Date.now() };
+      return { error: body.error?.details?.error_code || `HTTP ${r.status}`, at: Date.now(), http: r.status };
     }
     const five = h("5h-utilization");
     return {
@@ -191,8 +293,27 @@ async function probe(token) {
       at: Date.now(),
     };
   } catch (e) {
-    return { error: e.name || "error", at: Date.now() };
+    // fetch says only "TypeError: fetch failed"; the reason (DNS, refused, reset, timeout) is in `cause`.
+    const detail = [e.message, e.cause && (e.cause.code || e.cause.message)].filter(Boolean).join(": ");
+    return { error: e.name || "error", detail, at: Date.now() };
   }
+}
+
+// limits.json, one entry per account. A good probe stores the numbers and `at` (when they were
+// measured). A failed probe keeps the last good numbers and adds
+//   error  what failed (an error code, "HTTP <status>", or the exception name)
+//   detail for an exception, its message and cause ("fetch failed: ECONNRESET"); absent otherwise
+//   at     when this probe failed
+//   okAt   when the kept numbers were measured (missing when there never were any)
+// so `error` set means "do not trust this entry for a choice", and the numbers are only for
+// display: show them with the error and the age `now - okAt`.
+function failedEntry(prev, failed) {
+  const { error, at } = failed;
+  const why = failed.detail ? { error, detail: failed.detail, at } : { error, at };
+  if (!prev) return why;
+  const { error: _e, detail: _d, at: prevAt, okAt, ...good } = prev;
+  const since = prev.error ? okAt : prevAt;
+  return since ? { ...good, ...why, okAt: since } : why;
 }
 
 exports.refreshLimits = async (state) => {
@@ -200,12 +321,19 @@ exports.refreshLimits = async (state) => {
   const out = readJson(LIMITS, {});
   for (const [name, acct] of Object.entries(cfg.accounts || {})) {
     const token = name === "default" ? state.desktopToken : acct.tokenKey && envValue(acct.tokenKey);
-    if (token) out[name] = await probe(token);
+    if (!token) continue;
+    const r = await probe(token);
+    if (!r.error) { out[name] = r; continue; }
+    log(`limits: probe of ${name} failed: ${r.error}${r.http ? ` (HTTP ${r.http})` : ""}${r.detail ? ` (${r.detail})` : ""}`);
+    out[name] = failedEntry(out[name], r);
   }
-  try { fs.writeFileSync(LIMITS, JSON.stringify(out, null, 1)); } catch {}
+  try { writeAtomic(LIMITS, JSON.stringify(out, null, 1)); } catch (e) { log(`limits: cannot save limits.json: ${e.message}`); }
   return out;
 };
 
 exports.log = log;
+exports.readObject = readObject;
+exports.writeAtomic = writeAtomic;
 exports.best = best;
 exports.config = config;
+exports.PROBE_RETRY_MS = PROBE_RETRY_MS; // tests shorten the pauses

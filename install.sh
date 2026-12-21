@@ -32,7 +32,6 @@ if [ ! -f "$CONF/accounts.json" ]; then
 EOF
   echo "created accounts.json (the account Claude Desktop is signed in to)"
 fi
-[ -f "$CONF/tokens.env" ] || { touch "$CONF/tokens.env"; chmod 600 "$CONF/tokens.env"; }
 
 say_step "Claude Launcher in ~/Applications"
 mkdir -p "$HOME/Applications"

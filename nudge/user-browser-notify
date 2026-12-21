@@ -39,4 +39,11 @@ else
 fi
 
 # Lua reads and deletes the files before returning; -t keeps us inside the hook's 3 s.
-"$HS" -t 2 -c "$FN(\"$DIR\")" </dev/null >/dev/null 2>&1
+# Its stdout is the function's answer: `true` when the card was shown or dismissed, anything
+# else means Hammerspoon turned the request down (the files are gone either way).
+set +e
+RESULT=$("$HS" -t 2 -c "$FN(\"$DIR\")" </dev/null 2>/dev/null)
+RC=$?
+set -e
+[ "$RC" = 0 ] || { echo "user-browser-notify: hs failed (exit $RC), is Hammerspoon running?" >&2; exit "$RC"; }
+[ "$RESULT" = true ] || { echo "user-browser-notify: Hammerspoon did not accept the request" >&2; exit 3; }

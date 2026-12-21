@@ -49,8 +49,8 @@ fi
 # Hardened runtime (the official app has it; without it DYLD_INSERT_LIBRARIES works against the copy).
 # Done inside-out so every helper keeps its own entitlements (the renderer needs JIT): all Mach-O files,
 # then the bundles deepest first, then the app. The app drops the entitlements bound to Anthropic's team
-# (application-identifier, team identifier, keychain-access-groups) and the embedded provisioning profile
-# that vouches for them; every item gets disable-library-validation, because library validation compares
+# (application-identifier, team identifier, keychain-access-groups, associated-domains since 19.39161) and
+# the embedded provisioning profile that vouches for them: AMFI kills a copy that keeps any of them; every item gets disable-library-validation, because library validation compares
 # team ids and a copy signed with a local identity has none (the copy dies on launch without it).
 PB=/usr/libexec/PlistBuddy
 ENTS="$(mktemp -d)"
@@ -71,7 +71,8 @@ done < <(find "$TMP" -type f -print0)
 while IFS= read -r f; do
   resign "$f"
 done < <(find "$TMP/Contents" \( -name "*.app" -o -name "*.framework" \) -print | awk '{ print length($0) " " $0 }' | sort -rn | cut -d' ' -f2-)
-resign "$TMP" com.apple.application-identifier com.apple.developer.team-identifier keychain-access-groups
+resign "$TMP" com.apple.application-identifier com.apple.developer.team-identifier keychain-access-groups \
+  com.apple.developer.associated-domains
 rm -rf "$DST"; mv "$TMP" "$DST"
 echo "$sig" > "$STAMP"
 echo "built $DST from $ver"

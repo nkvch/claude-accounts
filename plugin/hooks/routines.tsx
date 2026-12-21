@@ -85,7 +85,7 @@ export function registerRoutines(on: Parameters<Register>[0]) {
 
     return (
       <Box flexDirection="column" gap="lg">
-        {section('routines', 'Рутины', hub.routines, ({ bad, healthy, reportError }) => (
+        {section('routines', 'Рутины', hub.routines, ({ bad, healthy, silentUnknown }) => (
           <Box flexDirection="column" gap="sm">
             {bad.map(r => {
               const color = r.kind === 'broken' ? 'error' : 'warning'
@@ -101,7 +101,7 @@ export function registerRoutines(on: Parameters<Register>[0]) {
               )
             })}
             <Box key="healthy">{note(bad.length ? `ещё ${healthy} в порядке` : `все ${healthy} в порядке`)}</Box>
-            {reportError && failed(`молчащие не видны, отчёт хаба не отвечает: ${reportError}`)}
+            {silentUnknown && note('молчание не проверялось')}
           </Box>
         ))}
         {section('important', 'Важное', hub.important, notes => (
@@ -110,8 +110,13 @@ export function registerRoutines(on: Parameters<Register>[0]) {
             {notes.map((n, i) => dated(`note-${i}`, n.text, n.ts))}
           </Box>
         ))}
-        {section('proactive', 'Проактивный агент', hub.proactive, found =>
-          found ? dated('finding', found.text, found.ts) : note('находок нет'))}
+        {section('proactive', 'Проактивный агент', hub.proactive, ({ pending, finding }) => (
+          <Box flexDirection="column" gap="sm">
+            {pending.length > 0 && <Text size="footnote" color="warning">{`Ждут ответа: ${pending.length}`}</Text>}
+            {pending.map((q, i) => dated(`question-${i}`, q.text, q.ts))}
+            {finding ? dated('finding', finding.text, finding.ts) : note('находок нет')}
+          </Box>
+        ))}
         {section('waits', 'data' in hub.waits ? `Ждём (${hub.waits.data.length})` : 'Ждём', hub.waits, waits => (
           <Box flexDirection="column" gap="sm">
             {waits.length === 0 && note('открытых ожиданий нет')}

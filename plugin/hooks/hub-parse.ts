@@ -1,6 +1,6 @@
 // The shapes the Hub answers with (serve.py, routines_report.py, registries/waiting.json) and what the Routines
 // pane takes from them. An unexpected shape throws: it must read as a failure, never as "nothing there".
-import type { BadRoutine, Note, Wait } from '../types'
+import type { BadRoutine, Note, Proactive, Wait } from '../types'
 
 export type Status = { label: string; name: string; state: string; exit: number | null; logAt: number | null; reason: string }
 export type Verdict = { verdict: string; why: string; lastRun: number | null }
@@ -42,8 +42,13 @@ export function sortRoutines(status: Status[], report: Map<string, Verdict> | nu
 export const parseImportant = (body: unknown): Note[] =>
   list(body).map(n => ({ ts: num(n.ts) ?? 0, text: text(n.text) })).sort((a, b) => b.ts - a.ts)
 
-// The newest proactive run that found something: most runs say there is nothing new.
-export const latestFinding = (body: unknown): Note | null =>
+// The questions still waiting for an answer, and the newest run that found something (most say there is nothing new).
+export const parseProactive = (body: unknown): Proactive => ({
+  pending: list(obj(body).pending).map(q => ({ ts: num(q.ts) ?? 0, text: text(q.question) || text(q.what) })),
+  finding: latestFinding(body),
+})
+
+const latestFinding = (body: unknown): Note | null =>
   list(obj(body).runs)
     .filter(r => r.empty !== true && text(r.text))
     .map(r => ({ ts: num(r.ts) ?? 0, text: text(r.text) }))

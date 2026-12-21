@@ -2,7 +2,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { HubBlock, HubSnapshot, Routines } from '../types'
-import { latestFinding, openWaits, parseImportant, parseReport, parseStatus, sortRoutines } from './hub-parse'
+import { openWaits, parseImportant, parseProactive, parseReport, parseStatus, sortRoutines } from './hub-parse'
 
 const API = 'http://127.0.0.1:8765/api'
 
@@ -27,7 +27,7 @@ async function block<T>($: EngineInterface, what: string, make: () => Promise<T>
   }
 }
 
-// The status says what launchd knows; the report adds the silent ones. Without the report the status still shows.
+// The status says what launchd knows; the report, when the Hub has it, adds the silent ones.
 async function routines($: EngineInterface): Promise<Routines> {
   const [status, report] = await Promise.all([
     get($, 'routines/status').then(parseStatus),
@@ -35,14 +35,14 @@ async function routines($: EngineInterface): Promise<Routines> {
   ])
   return 'data' in report
     ? sortRoutines(status, report.data)
-    : { ...sortRoutines(status, null), reportError: report.error }
+    : { ...sortRoutines(status, null), silentUnknown: true }
 }
 
 export async function readHub($: EngineInterface): Promise<HubSnapshot> {
   const [launchd, important, proactive, waits] = await Promise.all([
     block($, 'routines', () => routines($)),
     block($, 'important', () => get($, 'notify/important').then(parseImportant)),
-    block($, 'proactive feed', () => get($, 'proactive/feed').then(latestFinding)),
+    block($, 'proactive feed', () => get($, 'proactive/feed').then(parseProactive)),
     block($, 'waits', async () => {
       const file = await $.fs.read(await waitsFile($))
       if (typeof file !== 'string') throw new Error('файла нет')

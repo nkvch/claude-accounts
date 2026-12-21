@@ -40,7 +40,10 @@ export const FEED = {
     run(1797859800, 'FINDING-OLDER', false),
     run(1797870600, 'FINDING-LATEST', false),
   ],
-  pending: [],
+  pending: [
+    { qid: '59a94a09', action: 'life-planner-task', ts: 1797890280, question: 'QUESTION-OPEN', what: 'UNUSED-WHAT' },
+    { qid: '1c2d3e4f', action: 'life-planner-task', ts: 1797890000, question: '', what: 'FALLBACK-WHAT' },
+  ],
   last_run: 1797881400,
 }
 

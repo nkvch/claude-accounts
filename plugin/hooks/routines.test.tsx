@@ -68,11 +68,11 @@ test('broken and silent routines are listed with the reason, the healthy ones ar
   expect(await block('healthy')).toMatch(/\b2\b/)
 })
 
-test('without the report the broken ones still come from the status and the report failure is shown', async ($, on) => {
+test('without the report the broken ones still come from the status and no error is shown', async ($, on) => {
   const { block } = await boot($, on, { down: { 'routines/report': 'REASON-404' } })
   const text = await block('routines')
   expect(text).toMatch(/Gym sync/)
-  expect(text).toMatch(/REASON-404/)
+  expect(text).not.toMatch(/REASON-404/)
   expect(text).not.toMatch(/Mail monitor/)
   expect(await block('healthy')).toMatch(/\b3\b/)
 })
@@ -98,6 +98,13 @@ test('the latest run that found something is shown, newer empty runs are skipped
   const text = await block('proactive')
   expect(text).toMatch(/FINDING-LATEST/)
   expect(text).not.toMatch(/EMPTY-NEWEST|FINDING-OLDER/)
+})
+
+test('questions the proactive agent is still waiting on are shown, with the fallback text of an old entry', async ($, on) => {
+  const { block } = await boot($, on, {})
+  const text = await block('proactive')
+  expect(text).toMatch(/QUESTION-OPEN/)
+  expect(text).toMatch(/FALLBACK-WHAT/)
 })
 
 test('only open waits are shown', async ($, on) => {

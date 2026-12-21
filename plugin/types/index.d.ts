@@ -16,15 +16,16 @@ export type Probe = {
 // One block of the Routines pane: what was read, or why it could not be.
 export type HubBlock<T> = { data: T } | { error: string }
 export type BadRoutine = { name: string; kind: 'broken' | 'silent'; why: string; lastRun: number | null }
-// `reportError`: the Hub's report failed, so only the launchd state was judged.
-export type Routines = { bad: BadRoutine[]; healthy: number; reportError?: string }
+// `silentUnknown`: the Hub gave no report, so only the launchd state was judged.
+export type Routines = { bad: BadRoutine[]; healthy: number; silentUnknown?: boolean }
 export type Note = { ts: number; text: string }
 export type Wait = { who: string; what: string }
+export type Proactive = { pending: Note[]; finding: Note | null }
 export type HubSnapshot = {
   at: number
   routines: HubBlock<Routines>
   important: HubBlock<Note[]>
-  proactive: HubBlock<Note | null>
+  proactive: HubBlock<Proactive>
   waits: HubBlock<Wait[]>
 }
 

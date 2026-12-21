@@ -13,6 +13,21 @@ export type Probe = {
   okAt?: number
 }
 
+// One block of the Routines pane: what was read, or why it could not be.
+export type HubBlock<T> = { data: T } | { error: string }
+export type BadRoutine = { name: string; kind: 'broken' | 'silent'; why: string; lastRun: number | null }
+// `reportError`: the Hub's report failed, so only the launchd state was judged.
+export type Routines = { bad: BadRoutine[]; healthy: number; reportError?: string }
+export type Note = { ts: number; text: string }
+export type Wait = { who: string; what: string }
+export type HubSnapshot = {
+  at: number
+  routines: HubBlock<Routines>
+  important: HubBlock<Note[]>
+  proactive: HubBlock<Note | null>
+  waits: HubBlock<Wait[]>
+}
+
 declare module 'claude-code' {
   interface PluginState {
     subscriptions: {
@@ -27,6 +42,7 @@ declare module 'claude-code' {
       plans: Record<string, string>
       autoPlace: string
       barScale: string
+      hub: HubSnapshot | null
     }
   }
 }

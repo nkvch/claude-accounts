@@ -2,6 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Probe } from '../types'
+import { registerRoutines, ROUTINES_PANE, startRoutines } from './routines'
+import { hm } from './time'
 
 // The patched app (claude-accounts) tells every session where its code and config are
 // (CLAUDE_ACCOUNTS_APP / CLAUDE_ACCOUNTS_HOME) and which subscription it runs on (CC_ACCOUNT;
@@ -64,7 +66,6 @@ const ago = (ms: number) => {
 export const splitArgs = (line: string) =>
   [...line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(m => m[1] ?? m[2] ?? m[3])
 
-const hm = (d: Date) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 // 16:00 · Wed 03:00
 const when = (ms: number) => {
   const d = new Date(ms)
@@ -251,9 +252,10 @@ const arm = ($: EngineInterface) => {
   $.clock.every(WATCH_EVERY_MS, () => void watchAccounts($))
 }
 
-const openPane = ($: EngineInterface) =>
-  $.ui.open({ id: PANE, title: TITLE }).catch((err: unknown) => {
-    $.ui.log(`subscriptions: pane not opened: ${String(err)}`, { to: 'debug' })
+const SUBSCRIPTIONS_PANE = { id: PANE, title: TITLE }
+const openPane = ($: EngineInterface, pane: { id: string; title: string }) =>
+  $.ui.open(pane).catch((err: unknown) => {
+    $.ui.log(`subscriptions: pane ${pane.id} not opened: ${String(err)}`, { to: 'debug' })
   })
 
 // Reads this chat's subscription and the shared files and starts the tick; `fresh` is a new chat, not a reloaded plugin.
@@ -262,7 +264,10 @@ async function begin($: EngineInterface, fresh: boolean) {
   const acct = (await $.env.get('CC_ACCOUNT')) ?? 'default'
   await update($, account, () => acct)
   if (fresh) await update($, picked, () => acct)
-  if (fresh) void openPane($)
+  // One after the other, so the tabs keep their order.
+  if (fresh) void openPane($, SUBSCRIPTIONS_PANE).then(async () => {
+    if (await startRoutines($)) await openPane($, ROUTINES_PANE)
+  })
   void load($)
   void readAuto($)
   void readPick($)
@@ -272,9 +277,11 @@ async function begin($: EngineInterface, fresh: boolean) {
 let adding = false
 
 export const register: Register = on => {
+  registerRoutines(on)
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     await $.command.register({ name: 'limits', description: 'Show the subscriptions pane' })
+    await $.command.register({ name: 'routines', description: 'Show the routines pane: broken routines and open tails' })
     await $.command.register({ name: 'acct', description: 'Show or switch this chat\'s subscription by its name in accounts.json (no model call)' })
     seenOverrides = ''
     armed = true
@@ -291,8 +298,10 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     if (!e.isMeta) {
       try {
-        const waiting = (await $.ui.panes()).some(p => p.id === PANE && !p.isPlaced)
-        if (waiting) void openPane($)
+        const panes = await $.ui.panes()
+        for (const pane of [SUBSCRIPTIONS_PANE, ROUTINES_PANE]) {
+          if (panes.some(p => p.id === pane.id && !p.isPlaced)) void openPane($, pane)
+        }
       } catch (err) {
         $.ui.log(`subscriptions: panes not listed: ${String(err)}`, { to: 'debug' })
       }

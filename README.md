@@ -61,6 +61,7 @@ Set the plan of the account Claude Desktop is signed in to in `~/.claude-account
 - `acct scale` shows `adaptive`/`independent`; `acct scale adaptive|independent` sets `barScale` in `accounts.json` (also the "Bar width" button in the pane). `acct auto` shows whether new chats are placed automatically (`on`/`off`); `acct auto on|off` sets `autoPlace` in `accounts.json`, the next new chat follows it. `auto` is reserved for this: a subscription named `auto` cannot be moved to with `acct auto`.
 - The Subscriptions pane has an Auto-place switch for the same flag.
 - `/limits` reopens the pane.
+- `/routines` opens a second pane: broken and silent launchd routines, important notifications, the proactive agent's latest finding and open waits, read every 5 minutes from a local Hub (`http://127.0.0.1:8765` and `~/Programming/Hub/registries/waiting.json`). A new chat opens it by itself only where that Hub exists.
 
 ## Chat banner
 

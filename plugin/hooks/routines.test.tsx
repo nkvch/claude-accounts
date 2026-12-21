@@ -129,10 +129,10 @@ test('a new chat opens the pane only on a machine that has the Hub', async ($, o
   expect(opened).toContain('routines')
 })
 
-test('without the Hub a new chat does not open the pane, and /routines still does', async ($, on) => {
+test('without the Hub a new chat does not open the pane, and /hub still does', async ($, on) => {
   const { opened, clock } = await boot($, on, { noHub: true })
   expect(opened).not.toContain('routines')
-  await $.command.run({ command: 'routines', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 144 } })
+  await $.command.run({ command: 'hub', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 144 } })
   await clock.settle()
   expect(opened).toContain('routines')
 })

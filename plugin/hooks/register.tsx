@@ -281,7 +281,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     await $.command.register({ name: 'limits', description: 'Show the subscriptions pane' })
-    await $.command.register({ name: 'routines', description: 'Show the routines pane: broken routines and open tails' })
+    await $.command.register({ name: 'hub', description: 'Show the routines pane: broken routines and open tails' })
     await $.command.register({ name: 'acct', description: 'Show or switch this chat\'s subscription by its name in accounts.json (no model call)' })
     seenOverrides = ''
     armed = true

@@ -52,7 +52,7 @@ const stamp = (ms: number) => {
 }
 
 export function registerRoutines(on: Parameters<Register>[0]) {
-  on('command.run', { command: 'routines' }, async $ => {
+  on('command.run', { command: 'hub' }, async $ => {
     await $.ui.open(ROUTINES_PANE)
     if (!armed) arm($)
     void refresh($)

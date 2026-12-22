@@ -53,3 +53,15 @@ const wait = (id: string, what: string, done: unknown) =>
 export const WAITING = {
   waits: [wait('w1', 'WAIT-OPEN', null), wait('w2', 'WAIT-CLOSED', { date: '2026-12-16', note: 'answered' }), wait('w3', 'WAIT-SECOND', null)],
 }
+
+const key = (name: string, state: string, days_left: number | null, error: string | null, checked_at = '2026-12-20T09:00:00Z') =>
+  ({ name, kind: 'token', expires: null, days_left, state, error, checked_at })
+
+export const KEYS = [
+  key('KEY-SOON', 'soon', 6, null),
+  key('KEY-EXPIRED', 'expired', -3, null),
+  key('KEY-DEAD', 'dead', null, 'REASON-DEAD'),
+  key('KEY-FINE', 'ok', 200, null),
+  key('KEY-GOOD', 'ok', null, null),
+  key('KEY-MYSTERY', 'unknown', null, 'REASON-UNKNOWN'),
+]

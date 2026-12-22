@@ -1,14 +1,22 @@
-// Reads what the Hub already keeps: its local API and its registry of open waits. Nothing is written.
+// Reads what the Hub already keeps: its local API, its registry of open waits and the key watcher's file. Nothing is written.
 import type { EngineInterface } from 'claude-code'
 
 import type { HubBlock, HubSnapshot, Routines } from '../types'
-import { openWaits, parseImportant, parseProactive, parseReport, parseStatus, sortRoutines } from './hub-parse'
+import { openWaits, parseImportant, parseKeys, parseProactive, parseReport, parseStatus, sortRoutines } from './hub-parse'
 
 const API = 'http://127.0.0.1:8765/api'
 
 // Only a function declaration may be handed `$` from another file, so every helper here is one.
 export async function waitsFile($: EngineInterface) {
   return `${(await $.env.get('HOME')) ?? ''}/Programming/Hub/registries/waiting.json`
+}
+
+async function keys($: EngineInterface) {
+  const path = `${(await $.env.get('HOME')) ?? ''}/Programming/Hub/features/proactive-agent/keys_status.json`
+  if (!(await $.fs.exists(path))) return null
+  const file = await $.fs.read(path)
+  if (typeof file !== 'string') throw new Error('файл не читается')
+  return parseKeys(JSON.parse(file))
 }
 
 async function get($: EngineInterface, path: string): Promise<unknown> {
@@ -39,7 +47,7 @@ async function routines($: EngineInterface): Promise<Routines> {
 }
 
 export async function readHub($: EngineInterface): Promise<HubSnapshot> {
-  const [launchd, important, proactive, waits] = await Promise.all([
+  const [launchd, important, proactive, waits, watched] = await Promise.all([
     block($, 'routines', () => routines($)),
     block($, 'important', () => get($, 'notify/important').then(parseImportant)),
     block($, 'proactive feed', () => get($, 'proactive/feed').then(parseProactive)),
@@ -48,6 +56,7 @@ export async function readHub($: EngineInterface): Promise<HubSnapshot> {
       if (typeof file !== 'string') throw new Error('файла нет')
       return openWaits(JSON.parse(file))
     }),
+    block($, 'keys', () => keys($)),
   ])
-  return { at: Date.now(), routines: launchd, important, proactive, waits }
+  return { at: Date.now(), routines: launchd, important, proactive, waits, keys: watched }
 }

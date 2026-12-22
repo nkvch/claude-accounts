@@ -15,18 +15,24 @@ export type Probe = {
 
 // One block of the Routines pane: what was read, or why it could not be.
 export type HubBlock<T> = { data: T } | { error: string }
-export type BadRoutine = { name: string; kind: 'broken' | 'silent'; why: string; lastRun: number | null }
+// `recovered`: it was silent and has started again.
+export type BadRoutine = { name: string; kind: 'broken' | 'silent' | 'recovered'; why: string; lastRun: number | null }
 // `silentUnknown`: the Hub gave no report, so only the launchd state was judged.
 export type Routines = { bad: BadRoutine[]; healthy: number; silentUnknown?: boolean }
 export type Note = { ts: number; text: string }
 export type Wait = { who: string; what: string }
 export type Proactive = { pending: Note[]; finding: Note | null }
+export type KeyAlarm = { name: string; state: 'soon' | 'expired' | 'dead'; daysLeft: number | null; error: string }
+// `checkedAt` is the oldest check in the file, in ms.
+export type Keys = { alarms: KeyAlarm[]; ok: number; unknown: number; checkedAt: number | null }
 export type HubSnapshot = {
   at: number
   routines: HubBlock<Routines>
   important: HubBlock<Note[]>
   proactive: HubBlock<Proactive>
   waits: HubBlock<Wait[]>
+  // null: the key watcher has not written its file yet.
+  keys: HubBlock<Keys | null>
 }
 
 declare module 'claude-code' {

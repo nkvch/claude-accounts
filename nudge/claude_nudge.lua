@@ -379,6 +379,15 @@ function claudeNudgeState(key)
     return Q.stateOf(claudeNudgeQueue, key, isOpen)
 end
 
+-- `claude-nudge --close KEY`: the question was answered elsewhere. "closed" when a card
+-- (shown or queued) was taken down, else the state that says there was none.
+function claudeNudgeClose(key)
+    local state = claudeNudgeState(key)
+    if state ~= "open" and state ~= "queued" then return state end
+    claudeNudgeDismissKey(key, false)
+    return "closed"
+end
+
 function claudeNudge(title, body, session, action, key)
     if session == "" then session = nil end
     if action == "" or (type(action) == "table" and #action == 0) then action = nil end

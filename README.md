@@ -13,8 +13,9 @@ pane next to the chat:
 - what is left of each subscription's 5-hour and weekly limit, each bar drawn to the plan's size,
   with a blue mark where an even spend would be now (green ahead of that pace, amber a little
   behind, red far behind);
-- **Move chat here** — the chat restarts on that subscription as soon as it is idle (the app's
-  own quiet restart, no "interrupted" notice);
+- **Use** (or the dropdown at the top) moves the chat to another subscription. The pane shows which
+  one the chat runs on, and if the move has to wait or was refused, why. A chat that is working moves
+  too, without being interrupted. In a new chat, pick before the first message and it starts there;
 - **Add subscription** — macOS dialogs, a sign-in page in the browser you pick, done. No terminal. The app has to be running: it stores the new token (a session cannot write the encrypted store), and the dialog fails with a message if the app does not pick it up within 30 s.
 
 New chats pick a subscription by themselves: the one with the most weekly limit that would
@@ -45,10 +46,11 @@ Set the plan of the account Claude Desktop is signed in to in `~/.claude-account
 
 | File | What |
 | --- | --- |
-| `accounts.json` | subscriptions (see `accounts.example.json`): `label`, `tokenKey`, `plan`, `proX`, optional `note`, `auto: false` to never pick it for new chats, `env`; top-level `autoPlace` (default `true`; `false` = no automatic placement of new chats, no fallback to another subscription), top-level `rcRegistry` (optional path of the sessions registry that holds the always-on Remote Control list, see `rc-always.json` below), top-level `barScale` (`"adaptive"` default: each bar drawn to its plan size; `"independent"`: every bar full width, filled only relative to itself), `rules` pin folders to an account; optional `envFile` to keep tokens in a dotenv file of your own instead of `tokens.enc` (then nothing below about encryption applies: the file is read as it is) |
+| `accounts.json` | subscriptions (see `accounts.example.json`): `label`, `tokenKey`, `plan`, `proX`, optional `note`, `auto: false` to never pick it for new chats, `env`; top-level `autoPlace` (default `true`; `false` = no automatic placement of new chats, no fallback to another subscription), top-level `rcRegistry` (optional path of the sessions registry that holds the always-on Remote Control list, see `rc-always.json` below), top-level `newChatPane` (default `true`; `false` = a new chat's panes appear only after the first typed character), top-level `moveInPlace` (default `true`; `false` = a chat is moved by restarting its process, as before; for chats started after the change), top-level `barScale` (`"adaptive"` default: each bar drawn to its plan size; `"independent"`: every bar full width, filled only relative to itself), `rules` pin folders to an account; optional `envFile` to keep tokens in a dotenv file of your own instead of `tokens.enc` (then nothing below about encryption applies: the file is read as it is) |
 | `tokens.enc` | the long-lived tokens (from `claude setup-token`), JSON `{ "CC_TOKEN_<NAME>": "<base64>" }`, mode 600. Each value is encrypted with Electron's `safeStorage` (the app's own "Claude Safe Storage" Keychain item), so only the patched app can read it; a Code session, a script or another app that opens the file sees key names only. A running Code session does get its own subscription token in its environment (that is how Claude Code receives it), and any process of the same macOS user can read other processes' environment (`ps eww`), so the encryption protects the token at rest, not from your own running sessions. An old plain `tokens.env` is moved here when the app starts (encrypted, read back and compared, then deleted; left alone if anything fails). If the app cannot decrypt (Keychain refused, safeStorage unavailable), it says so in `state/hook.log` and in one dialog, and sessions that need a subscription token run on the desktop login |
 | `state/incoming/` | where **Add subscription** leaves a new token for a moment (folder 700, file 600): the app encrypts it into `tokens.enc` within a second and deletes the file |
 | `state/` | `hook.log` (which session got which account), `launch.log`, `limits.json`, `overrides.json`, `rc-live.json` (sessions that had Remote Control on, restored after an app restart; written by the app, do not edit) |
+| `state/running/` | one JSON file per chat, written by the app: the subscription the chat runs on, the one picked, and whether it is `on`, `moving`, `waiting` or `refused`, with the reason. The pane and `acct` read it. Files older than 30 days are removed at start |
 | `rc-always.json` | optional, written by you: the always-on Remote Control list, a JSON list of session ids (`["local_<uuid>", ...]`). Used only when `accounts.json` has no `rcRegistry` key; with that key (an absolute or `~/` path) the list comes from the shared sessions registry instead: `{"sessions": [{"id": "local_<uuid>", "remote": true}, ...]}`, where only entries with `remote: true` are on the list (`false` or missing = not on it; an id that is not `local_<hex-and-dashes>` is ignored and logged once). A registry path may also point at a plain list of ids. Listed sessions get Remote Control at every app start (together with the ones in `state/rc-live.json`), and while the app runs a check every 30 s turns it back on for any of them found off (a failed restore, a restart onto another subscription); a failure (expired login) is logged once and retried with a growing pause, up to 10 min. An archived session is skipped until the list changes. Remote Control is never turned off, and sessions not on the list are not touched. The list is re-read on every check, so no restart is needed; take a session off it to stop it being forced on. Missing file = empty list; an unusable one is logged once and treated as empty |
 | `inject.js` | optional: your own script run in every page of the app |
 | `demo.json` | optional: made-up subscriptions for screenshots (copy `demo.example.json`); remove it to see your own |
@@ -57,7 +59,7 @@ Set the plan of the account Claude Desktop is signed in to in `~/.claude-account
 
 ## In a session
 
-- `/acct` shows the chat's subscription; `/acct <name>` moves it (same as the pane's button).
+- `/acct` shows the chat's subscription; `/acct <name>` moves it, like the pane's **Use** button, and waits up to 8 s to say whether it runs there, has to wait, or was refused. A subscription that failed its check in the last 30 minutes (not a network error) is refused at once, and the chat stays where it is.
 - `acct scale` shows `adaptive`/`independent`; `acct scale adaptive|independent` sets `barScale` in `accounts.json` (also the "Bar width" button in the pane). `acct auto` shows whether new chats are placed automatically (`on`/`off`); `acct auto on|off` sets `autoPlace` in `accounts.json`, the next new chat follows it. `auto` is reserved for this: a subscription named `auto` cannot be moved to with `acct auto`.
 - The Subscriptions pane has an Auto-place switch for the same flag.
 - `/limits` reopens the pane.
@@ -131,8 +133,8 @@ One line each; the detail stays in the chat.
 `app/patch.js` edits a copy of Claude Desktop's `app.asar` in four places, each matched exactly
 once (and in exactly one file) or the build fails and touches nothing: it loads the hook at startup, lets the hook
 choose the token when a Code session's process is spawned (and keeps the desktop's own token out
-of it), exposes the app's quiet session restart, and turns the copy's self-updater off. `hook.js`,
-`logic.js`, `idle.js` and `tokens.js` are copied into the copy's `app.asar` at build time and run from there, so the
+of it), exposes the app's quiet session restart, and turns the copy's self-updater off. `hook.js`
+and the files it loads (`BUNDLED` in `patch.js`) are copied into the copy's `app.asar` at build time and run from there, so the
 repo folder is not read while the app runs; changing any of them (or `patch.js`) needs a rebuild, which
 the launcher does by itself on the next start (`CLAUDE_ACCOUNTS_DST=/some/test.app ./app/build.sh --force`
 builds somewhere else without touching the live copy). If the hook cannot load, the app still starts but
@@ -142,7 +144,12 @@ the ones tied to Anthropic's team, and with `disable-library-validation` (a loca
 validate against). It is re-signed ad hoc, unless a code-signing identity named "Claude Accounts Local Signing" is in the
 login keychain: then it is signed with that one, and the Keychain's "Always Allow" for "Claude Safe
 Storage" survives a rebuild instead of asking again after every Claude update. A self-signed
-certificate with the code-signing extended key usage is enough; it does not need to be trusted. `app/logic.js` holds the choosing logic. Usage
+certificate with the code-signing extended key usage is enough; it does not need to be trusted. `app/logic.js` holds the choosing logic, `app/swap.js` puts another
+login into a running chat's process, and `app/move.js` handles a move with it, falling back to the app's quiet restart
+(also when the other subscription has an `env` of its own: only a new process can take that).
+`app/slots.js` makes room for the chat you open when the app's process limit is reached (chats with Remote Control on raise
+the limit, to twice the app's own at most), `app/newchat.js` starts the
+new-chat page's process before you type, and `app/next.js` carries a pick made there over to the chat it becomes, or to the next new chat within 30 minutes. Usage
 numbers come from the rate-limit headers of a 1-token request per subscription, every 10 minutes, made by the app itself and written to `state/limits.json`; each chat's pane reads that one file (re-read every 20 s), so all chats show the same numbers.
 
 Not covered: claude.ai chats, the app's own usage ring (it shows the desktop login), SSH and cloud

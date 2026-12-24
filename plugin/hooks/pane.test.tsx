@@ -41,7 +41,7 @@ test('each subscription shows what is left and the dropdown moves the chat onto 
   const header = async () => (await ui.find({ type: 'Text', text: /This chat runs on/ }))?.text
   expect(await header()).toMatch(/This chat runs on\s+Work\b/)
   expect(await header()).not.toMatch(/Personal/)
-  expect(await ui.find({ type: 'Text', text: /Switching to/ })).toBeFalsy()
+  expect(await ui.find({ type: 'Box', key: 'state-moving' })).toBeFalsy()
   expect((await ui.find({ type: 'Text', text: /Ultra · 10x/ }))?.text).toMatch(/Personal\s+Ultra · 10x/)
   const card = async (k: string) => (await ui.find({ type: 'Box', key: `card-${k}` }))?.props
   expect(await card('default')).toMatchObject({ borderStyle: 'round', borderColor: 'claude', borderDimColor: false })
@@ -57,7 +57,7 @@ test('each subscription shows what is left and the dropdown moves the chat onto 
   await ui.select({ key: 'account', value: 'personal' })
   expect(acctRuns()).toEqual([['/opt/ca/app/acct', 'personal']])
   expect((await ui.find({ type: 'Select', key: 'account' }))?.props).toMatchObject({ value: 'personal' })
-  expect((await ui.find({ type: 'Text', text: /Switching to/ }))?.text).toMatch(/Switching to Personal when this chat is idle/)
+  expect((await ui.find({ type: 'Box', key: 'state-moving' }))?.text).toMatch(/Personal/)
   expect(await header()).toMatch(/This chat runs on\s+Work\b/)
   expect(await header()).not.toMatch(/Personal/)
   expect(await card('personal')).toMatchObject({ borderColor: 'suggestion', borderDimColor: false })
@@ -65,7 +65,7 @@ test('each subscription shows what is left and the dropdown moves the chat onto 
   expect(await ui.find({ type: 'Button', key: 'move-default' })).toMatchObject({ props: { label: 'Use' } })
   await ui.select({ key: 'account', value: 'default' })
   expect(acctRuns()).toEqual([['/opt/ca/app/acct', 'personal'], ['/opt/ca/app/acct', 'default']])
-  expect(await ui.find({ type: 'Text', text: /Switching to/ })).toBeFalsy()
+  expect(await ui.find({ type: 'Box', key: 'state-moving' })).toBeFalsy()
   await ui.unmount()
 })
 
@@ -160,6 +160,8 @@ type World = {
   demo?: unknown
   // the content of state/overrides.json (session id -> account name), as `acct` writes it
   overrides?: unknown
+  // the content of state/running/<sid>.json: an object, a string (verbatim, e.g. half written) or undefined (no file)
+  running?: unknown
   // mount the pane with no session.start, as after a plugin reload
   noStart?: boolean
   surface?: 'desktop' | 'terminal'
@@ -180,11 +182,16 @@ async function boot($: Parameters<Parameters<typeof test>[1]>[0], on: Parameters
     if (path.endsWith('demo.json')) return typeof w.demo === 'string' || w.demo === undefined ? w.demo : JSON.stringify(w.demo)
     if (path.endsWith('state/overrides.json')) return w.overrides === undefined ? undefined : JSON.stringify(w.overrides)
     if (path.endsWith('accounts.json')) return JSON.stringify(w.accounts ?? ACCOUNTS)
+    if (path.endsWith(`state/running/${CHAT}.json`)) {
+      statusReads++
+      return typeof w.running === 'string' || w.running === undefined ? w.running : JSON.stringify(w.running)
+    }
     if (path.endsWith('state/limits.json') && 'limits' in w) return typeof w.limits === 'string' || w.limits === undefined ? w.limits : JSON.stringify(w.limits)
     if (path.endsWith('state/limits.json')) return JSON.stringify(PROBES)
     return undefined
   }
   const logs: string[] = []
+  let statusReads = 0
   on('fs.read', (_, e) => ({ value: read(e.path) }))
   on('ui.log', (_, e) => { logs.push(e.text); return { value: undefined } })
   on('ui.toast', (_, e) => { toasts.push(e.text); return { value: undefined } })
@@ -197,7 +204,7 @@ async function boot($: Parameters<Parameters<typeof test>[1]>[0], on: Parameters
   await clock.settle()
   const ui = await $.ui.mount({ ...PANE, surface: w.surface ?? 'desktop' })
   await clock.settle()
-  return { ui, runs, toasts, clock, logs }
+  return { ui, runs, toasts, clock, logs, reads: () => statusReads }
 }
 
 test('a plan is drawn in proportion, not floored; one below the minimum share is drawn at exactly the minimum', async ($, on) => {
@@ -323,7 +330,7 @@ test('a failed `acct <name>` toasts the error and leaves the pick where it was',
     expect((await ui.find({ type: 'Select', key: 'account' }))?.props).toMatchObject({ value: 'default' })
   }
   expect(toasts).toEqual(['no such account', 'boom', 'nothing to do'])
-  expect(await ui.find({ type: 'Text', text: /Switching to/ })).toBeFalsy()
+  expect(await ui.find({ type: 'Box', key: 'state-moving' })).toBeFalsy()
   await ui.unmount()
 })
 
@@ -694,7 +701,7 @@ test('after `/acct <name>` the pane and the dropdown show the subscription the c
   expect(await select(ui)).toMatchObject({ value: 'default' })
   await $.command.run({ command: 'acct', args: 'personal' })
   expect(await select(ui)).toMatchObject({ value: 'personal' })
-  expect(await ui.find({ type: 'Text', text: /Switching to/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Box', key: 'state-moving' })).toBeTruthy()
   await ui.unmount()
 })
 
@@ -858,5 +865,187 @@ test('on a terminal, where a cell is one character, every label, percent and res
   expect(await width('label-mine-7')).toBeGreaterThanOrEqual('Week'.length)
   expect(await width('pct-mine-7')).toBeGreaterThanOrEqual('93%'.length)
   expect(await width('reset-mine-7')).toBeGreaterThanOrEqual(reset.length)
+  await ui.unmount()
+})
+
+// ---- the status file: what the chat really runs on, and why it does not move ----
+
+const CHAT = 'local_0123abcd-4567'
+const IN_CHAT = { CLAUDE_CODE_HOST_SESSION_ID: CHAT }
+const status = (account: string, wanted: string, phase: string, code = '', detail = '') => ({ account, wanted, phase, code, detail, at: Date.now() })
+type Ui = Awaited<ReturnType<typeof boot>>['ui']
+const runsOn = async (ui: Ui) => (await ui.find({ type: 'Text', text: /This chat runs on/ }))?.text ?? ''
+// The line under "This chat runs on", by the state it reports; undefined when there is none.
+const line = async (ui: Ui, state: 'moving' | 'waiting' | 'refused') => (await ui.find({ type: 'Box', key: `state-${state}` }))?.text
+const anyLine = async (ui: Ui) => (await line(ui, 'moving')) ?? (await line(ui, 'waiting')) ?? (await line(ui, 'refused'))
+const cardOf = async (ui: Ui, k: string) => (await ui.find({ type: 'Box', key: `card-${k}` }))?.props
+
+for (const noStart of [false, true]) {
+  // Catches: the pane trusting CC_ACCOUNT, which is stale after a move (and after a plugin reload).
+  test(`the status file wins over a stale CC_ACCOUNT${noStart ? ' after a plugin reload' : ''}`, async ($, on) => {
+    const { ui } = await boot($, on, { noStart, env: { ...IN_CHAT, CC_ACCOUNT: 'personal' }, running: status('side', 'side', 'on') })
+    expect(await runsOn(ui)).toMatch(/Side project/)
+    expect(await select(ui)).toMatchObject({ value: 'side' })
+    expect(await cardOf(ui, 'side')).toMatchObject({ borderColor: 'claude' })
+    expect(await anyLine(ui)).toBeUndefined()
+    await ui.unmount()
+  })
+}
+
+// Catches: a press that is never followed up, so a move that waited keeps looking unmoved until another press.
+test('a move that waits shows why, and later shows the new account without a press', async ($, on) => {
+  const w: World = { env: IN_CHAT, running: status('default', 'default', 'on') }
+  w.acct = argv => {
+    if (argv[1] === 'personal') w.running = status('default', 'personal', 'waiting', 'busy')
+    return OK('this session -> personal (Personal); waiting')
+  }
+  const { ui, clock } = await boot($, on, w)
+  await ui.select({ key: 'account', value: 'personal' })
+  await clock.settle()
+  expect(await line(ui, 'waiting')).toMatch(/Personal/)
+  expect(await runsOn(ui)).toMatch(/Work/)
+  expect(await cardOf(ui, 'personal')).toMatchObject({ borderColor: 'suggestion' })
+  w.running = status('personal', 'personal', 'on')
+  await clock.advance(1000)
+  expect(await runsOn(ui)).toMatch(/Personal/)
+  expect(await anyLine(ui)).toBeUndefined()
+  await ui.unmount()
+})
+
+// Catches: a refused move drawn as if it were still on its way ("next", a blue card, a moving line).
+test('a refused move does not look pending: it says why and the picked card offers Use again', async ($, on) => {
+  const { ui } = await boot($, on, { env: IN_CHAT, running: status('default', 'personal', 'refused', 'login', 'HTTP-401-MARK') })
+  const why = await line(ui, 'refused')
+  expect(why).toMatch(/Personal/)
+  expect(why).toContain('HTTP-401-MARK')
+  expect(await line(ui, 'moving')).toBeUndefined()
+  expect(await line(ui, 'waiting')).toBeUndefined()
+  expect((await cardOf(ui, 'personal'))?.borderColor).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'move-personal' })).toBeTruthy()
+  await ui.unmount()
+})
+
+// Catches: two reasons worded the same, or a code the pane does not know shown as nothing or without its detail.
+test('each reason has its own words, and an unknown one still shows its detail', async ($, on) => {
+  const codes = ['busy', 'login', 'no-token', 'no-answer', 'no-process', 'phone-link', 'error', 'code-from-a-later-app']
+  const w: World = { env: IN_CHAT, running: status('default', 'personal', 'waiting', codes[0]) }
+  const { ui, clock } = await boot($, on, w)
+  for (const phase of ['waiting', 'refused'] as const) {
+    const said: string[] = []
+    for (const code of codes) {
+      w.running = status('default', 'personal', phase, code, 'DETAIL-MARK')
+      await clock.advance(WATCH_EVERY_MS)
+      said.push((await line(ui, phase)) ?? '')
+    }
+    expect(said.filter(Boolean)).toHaveLength(codes.length)
+    expect(new Set(said).size).toBe(codes.length)
+    expect(said.at(-1)).toContain('DETAIL-MARK')
+  }
+  await ui.unmount()
+})
+
+// Catches: a pick the app has not written about yet shown with the previous move's answer.
+test('a pick newer than the status file is shown as moving, not with the old answer', async ($, on) => {
+  const { ui } = await boot($, on, { env: IN_CHAT, running: status('default', 'side', 'refused', 'login'), overrides: { [CHAT]: 'personal' } })
+  expect(await line(ui, 'moving')).toMatch(/Personal/)
+  expect(await line(ui, 'refused')).toBeUndefined()
+  await ui.unmount()
+})
+
+// Catches: a half-written file blanking the pane or throwing away what was known.
+test('a broken status file keeps what the pane last knew', async ($, on) => {
+  const w: World = { env: IN_CHAT, running: status('side', 'side', 'on') }
+  const { ui, clock } = await boot($, on, w)
+  w.running = '{"account": "perso'
+  await clock.advance(WATCH_EVERY_MS)
+  expect(await runsOn(ui)).toMatch(/Side project/)
+  await ui.unmount()
+})
+
+// Catches: a broken file on the first read leaving the pane blank or on the wrong account.
+test('a status file that was never readable leaves CC_ACCOUNT in charge', async ($, on) => {
+  const { ui } = await boot($, on, { env: { ...IN_CHAT, CC_ACCOUNT: 'side' }, running: '[1' })
+  expect(await runsOn(ui)).toMatch(/Side project/)
+  expect(await hasText(ui, left(PROBES.side.seven))).toBe(true)
+  await ui.unmount()
+})
+
+// Catches: the answer to the first press arriving late and undoing the second.
+test('two quick presses end on the last one', async ($, on) => {
+  const answers: Record<string, (r: Run) => void> = {}
+  const w: World = { env: IN_CHAT, running: status('default', 'default', 'on') }
+  w.acct = argv => (argv[1] === 'auto' ? OK('on\n') : new Promise<Run>(r => { answers[argv[1]!] = r }))
+  const { ui, clock, toasts } = await boot($, on, w)
+  await ui.select({ key: 'account', value: 'personal' })
+  await clock.settle()
+  await ui.select({ key: 'account', value: 'side' })
+  await clock.settle()
+  w.running = status('default', 'personal', 'moving')
+  await clock.advance(300)
+  expect(await select(ui)).toMatchObject({ value: 'side' })
+  w.running = status('side', 'side', 'on')
+  answers['side']!(OK('this session -> side (Side project); it runs on it now'))
+  await clock.settle()
+  answers['personal']!(OK('this session -> personal (Personal); it runs on it now'))
+  await clock.settle()
+  expect(await select(ui)).toMatchObject({ value: 'side' })
+  expect(await runsOn(ui)).toMatch(/Side project/)
+  expect(toasts).toHaveLength(1)
+  await ui.unmount()
+})
+
+// Catches: a loop per press, or a loop that reads the file for ever.
+test('after presses the file is followed by one loop, and the loop ends after a minute', async ($, on) => {
+  const w: World = { env: IN_CHAT, running: status('default', 'default', 'on') }
+  w.acct = argv => {
+    if (argv[1] !== 'auto') w.running = status('default', argv[1]!, 'waiting', 'busy')
+    return OK(`this session -> ${argv[1]} (x); waiting`)
+  }
+  const { ui, clock, reads } = await boot($, on, w)
+  await ui.select({ key: 'account', value: 'personal' })
+  await clock.settle()
+  await ui.select({ key: 'account', value: 'side' })
+  await clock.settle()
+  let before = reads()
+  await clock.advance(3000)
+  // ten steps of 300 ms
+  expect(reads() - before).toBe(10)
+  await clock.advance(64_000)
+  before = reads()
+  await clock.advance(3000)
+  expect(reads() - before).toBe(0)
+  await ui.unmount()
+})
+
+// Catches: a toast that promises a move which the app says has to wait.
+test('the toast after a press gives the real result', async ($, on) => {
+  const w: World = { env: IN_CHAT, running: status('default', 'default', 'on') }
+  w.acct = argv => {
+    if (argv[1] === 'auto') return OK('on\n')
+    w.running = status('default', 'personal', 'waiting', 'login', 'HTTP-401-MARK')
+    return OK('this session -> personal (Personal); waiting')
+  }
+  const { ui, clock, toasts } = await boot($, on, w)
+  await ui.select({ key: 'account', value: 'personal' })
+  await clock.settle()
+  expect(toasts).toHaveLength(1)
+  expect(toasts[0]).toContain('HTTP-401-MARK')
+  await ui.unmount()
+})
+
+// Catches: /acct starting a move the pane does not follow until the 20 s tick.
+test('after /acct the pane follows the move without waiting for the tick', async ($, on) => {
+  const w: World = { env: IN_CHAT, running: status('default', 'default', 'on') }
+  w.acct = argv => {
+    if (argv[1] === 'personal') w.running = status('default', 'personal', 'moving')
+    return OK(argv[1] === 'personal' ? 'this session -> personal (Personal); moving' : 'on\n')
+  }
+  const { ui, clock } = await boot($, on, w)
+  await $.command.run({ command: 'acct', args: 'personal' })
+  await clock.settle()
+  expect(await line(ui, 'moving')).toMatch(/Personal/)
+  w.running = status('personal', 'personal', 'on')
+  await clock.advance(1000)
+  expect(await runsOn(ui)).toMatch(/Personal/)
   await ui.unmount()
 })

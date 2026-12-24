@@ -13,6 +13,17 @@ export type Probe = {
   okAt?: number
 }
 
+export type MovePhase = 'on' | 'moving' | 'waiting' | 'refused'
+
+// state/running/<sid>.json, written by the app's main process; `at` is read by `acct` only.
+export type MoveStatus = {
+  account: string
+  wanted: string
+  phase: MovePhase
+  code: string
+  detail: string
+}
+
 declare module 'claude-code' {
   interface PluginState {
     subscriptions: {
@@ -27,6 +38,7 @@ declare module 'claude-code' {
       plans: Record<string, string>
       autoPlace: string
       barScale: string
+      status: MoveStatus | null
     }
   }
 }

@@ -116,7 +116,7 @@ if (mgrFile === spawnFile) s = m; else fs.writeFileSync(mgrFile, m);
 fs.writeFileSync(spawnFile, s);
 
 // 2b. Pause idle normal sessions after 30 minutes (the server flag says never), except with Remote Control on.
-const idleDefaultFile = pickOne(chunks, (f) => /function [\w$]+\(([\w$]+)\)\{if\(\1\.unused\)\{[^{}]*\}if\(\1\.unattended\)return/.test(read(f)), "idle default chunk");
+const idleDefaultFile = pickOne(chunks, (f) => /function [\w$]+\(([\w$]+)\)\{(?:if\(\1\.(?:unused|unattended)\)(?:\{[^{}]*\}|return [\w$]+;)){2}let/.test(read(f)), "idle default chunk");
 fs.writeFileSync(idleDefaultFile, patchIdleDefault(fs.readFileSync(idleDefaultFile, "utf8"), once));
 const idleConfigFile = pickOne(chunks, (f) => /idleTimeoutMs:[\w$]+=>\{let [\w$]+=[\w$]+===void 0\?void 0:[\w$]+\.held\(/.test(read(f)), "idle config chunk");
 fs.writeFileSync(idleConfigFile, patchIdleConfig(fs.readFileSync(idleConfigFile, "utf8"), once));

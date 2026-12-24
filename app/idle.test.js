@@ -66,6 +66,29 @@ test("unpatched fragment gives no timer (the test harness is not trivially true)
   assert.strictEqual(timeoutFor([DEFAULT, CONFIG], { flag: 0, session: {} }), 0);
 });
 
+// 19.56994.1: both parts in one chunk, "unattended" checked before "unused", no startsOnIntent.
+const ONE_CHUNK = fs.readFileSync(path.join(__dirname, "fixtures/idle-one-chunk-fragment.js"), "utf8");
+
+function oneChunkTimeout(src, { flag, session, unused = false }) {
+  let config;
+  const X = { Ot: function (c) { config = c; return { getState: () => ({ unused }) }; }, At: () => false };
+  const manager = { held: () => (session ? { ...session } : undefined) };
+  const t = { ix: (id, held) => held(id)?.scheduledTaskId !== undefined, fmn: (id) => (id === "4041267332" ? flag : null), ecn() {} };
+  const s = { D: (e) => !!e.scheduledTaskId && !!e.remoteControlAutoEnabled };
+  new Function("t", "X", "s", "dh", "manager", `${src}\nreturn JSe(manager);`)(t, X, s, () => false, manager);
+  return config.idleTimeoutMs("local_1");
+}
+
+test("one-chunk bundle: only a normal session without Remote Control gets the 30 minutes", () => {
+  const src = patchIdleConfig(patchIdleDefault(ONE_CHUNK, once), once);
+  assert.strictEqual(oneChunkTimeout(ONE_CHUNK, { flag: 0, session: {} }), 0); // unpatched
+  assert.strictEqual(oneChunkTimeout(src, { flag: 0, session: {} }), MIN30);
+  assert.strictEqual(oneChunkTimeout(src, { flag: 600000, session: {} }), 600000);
+  assert.strictEqual(oneChunkTimeout(src, { flag: 0, session: { remoteControlEnabled: true } }), 0);
+  assert.strictEqual(oneChunkTimeout(src, { flag: 0, session: { remoteControlConnecting: true } }), 0);
+  assert.strictEqual(oneChunkTimeout(src, { flag: 0, session: { scheduledTaskId: "x" } }), 900000);
+});
+
 test("patch refuses a bundle whose structure changed", () => {
   assert.throws(() => patchIdleDefault(DEFAULT.replace("if(e.unattended)", "if(e.attended)"), once));
   assert.throws(() => patchIdleDefault(DEFAULT.replace("Number.isNaN", "isNaN"), once));

@@ -8,6 +8,9 @@ import type { MovePhase, MoveStatus, Probe } from '../types'
 // unset = the desktop login). CC_ACCOUNT is stale after a move; the app's status file is not.
 const PANE = 'subscriptions'
 const TITLE = 'Subscriptions'
+// The row above the message box of a chat with no message yet. The app seats no side pane there until a button
+// of the plugin's own row is pressed, so the subscriptions are offered in the row itself.
+export const DRAFT_ROW = 'above-prompt-draft'
 const where = { app: '', home: '', sid: '' }
 const ACCT = () => `${where.app}/acct`
 const ACCOUNTS = () => `${where.home}/accounts.json`
@@ -194,6 +197,29 @@ async function runMove($: EngineInterface, name: string) {
     if (press === presses) await settle(false)
     throw err
   }
+}
+
+// A press on a subscription, in the pane or in the new chat's row: moves the chat and says how it went.
+async function pickAccount($: EngineInterface, name: string, nameOf: (k: string) => string) {
+  try {
+    const { run, moved, latest, status: s } = await runMove($, name)
+    if (!latest) return
+    if (!moved) $.ui.toast((run.stderr || run.stdout).trim())
+    else if (s?.wanted !== name) $.ui.toast(`${nameOf(name)} is picked, this chat has not moved yet`)
+    else $.ui.toast(moveLine(s, name, s.account, nameOf)?.text ?? `This chat now runs on ${nameOf(name)}`)
+  } catch (err) {
+    $.ui.toast(`Could not switch to ${nameOf(name)}: ${String(err)}`)
+  }
+}
+
+// "12% left" by the tighter of the two limits, or '' when there are no live numbers to go by.
+function leftText(p: Probe | undefined, now: number) {
+  if (p?.error) return "can't check"
+  if (!p || (typeof p.at === 'number' && now - p.at > LIMITS_FRESH_MS)) return ''
+  const windows = [[p.five, p.fiveReset], [p.seven, p.sevenReset]] as const
+  // A window past its reset is over: its old percent says nothing.
+  const used = windows.flatMap(([pct, reset]) => (pct == null || (reset && reset <= now) ? [] : [pct]))
+  return used.length ? `${100 - Math.max(0, Math.min(100, Math.round(Math.max(...used))))}% left` : ''
 }
 
 // The accounts list as last read: when it changes (a subscription added), read the config and the
@@ -449,6 +475,29 @@ export const register: Register = on => {
     }
   })
 
+  on('ui.render', { component: 'AbovePrompt', requestId: DRAFT_ROW }, async ($, e, next) => {
+    const names = await read($, labels)
+    if (!where.app || Object.keys(names).length < 2) return next(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const nameOf = (k: string) => names[k] ?? k
+    const shown = await read($, picked)
+    const probes = await read($, limits)
+    const now = Date.now()
+    const line = moveLine(await read($, status), shown, await read($, account), nameOf)
+    return (
+      <Box flexDirection="column" gap="xs">
+        <Box flexDirection="row" flexWrap="wrap" alignItems="center" gap="sm">
+          {Object.keys(names).map(k => (
+            <Button key={`draft-${k}`} label={[`${k === shown ? '✓ ' : ''}${nameOf(k)}`, leftText(probes[k], now)].filter(Boolean).join(' · ')}
+              variant="secondary" onPress={() => (k === shown ? openPane($) : pickAccount($, k, nameOf))} />
+          ))}
+          <Button key="draft-details" label="Subscriptions" plain dimColor onPress={() => openPane($)} />
+        </Box>
+        {line && line.kind !== 'moving' && <Text size="footnote" color="warning">{line.text}</Text>}
+      </Box>
+    )
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
     const { Box, Button, Text } = ui
@@ -485,17 +534,7 @@ export const register: Register = on => {
     const auto = await read($, autoPlace)
 
     const now = Date.now()
-    const moveHere = (name: string) => async () => {
-      try {
-        const { run, moved, latest, status: s } = await runMove($, name)
-        if (!latest) return
-        if (!moved) $.ui.toast((run.stderr || run.stdout).trim())
-        else if (s?.wanted !== name) $.ui.toast(`${nameOf(name)} is picked, this chat has not moved yet`)
-        else $.ui.toast(moveLine(s, name, s.account, nameOf)?.text ?? `This chat now runs on ${nameOf(name)}`)
-      } catch (err) {
-        $.ui.toast(`Could not switch to ${nameOf(name)}: ${String(err)}`)
-      }
-    }
+    const moveHere = (name: string) => () => pickAccount($, name, nameOf)
     const flipAuto = async () => {
       if (auto === 'unknown') {
         const why = await readAuto($)

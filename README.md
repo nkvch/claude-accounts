@@ -15,7 +15,7 @@ pane next to the chat:
   behind, red far behind);
 - **Use** (or the dropdown at the top) moves the chat to another subscription. The pane shows which
   one the chat runs on, and if the move has to wait or was refused, why. A chat that is working moves
-  too, without being interrupted. In a new chat, pick before the first message and it starts there;
+  too, without being interrupted. In a new chat, pick before the first message, in the row above the message box, and it starts there;
 - **Add subscription** — macOS dialogs, a sign-in page in the browser you pick, done. No terminal. The app has to be running: it stores the new token (a session cannot write the encrypted store), and the dialog fails with a message if the app does not pick it up within 30 s.
 
 New chats pick a subscription by themselves: the one with the most weekly limit that would

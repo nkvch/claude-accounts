@@ -1,7 +1,7 @@
 #!/bin/bash
 # acct            -> show this session's subscription
-# acct <name>     -> run this session on <name> (a key of accounts.json); the app restarts the
-#                    session's process quietly as soon as it is idle (hook.js restartPending)
+# acct <name>     -> run this session on <name> (a key of accounts.json); waits for the app's answer
+#                    in state/running/<session>.json (hook.js restartPending moves the chat)
 # acct auto       -> on|off: whether new chats are placed on a subscription automatically
 # acct auto on|off -> set `autoPlace` in accounts.json; the next new chat follows it
 HOME_DIR="${CLAUDE_ACCOUNTS_HOME:-$HOME/.claude-accounts}"
@@ -118,12 +118,27 @@ PYSCALE
 fi
 [ -n "$SID" ] || { echo "not inside a Claude Desktop Code session"; exit 1; }
 if [ -z "${1:-}" ]; then
-  echo "now: ${CC_ACCOUNT:-default}"; exit 0
+  # CC_ACCOUNT is stale once the app has moved the chat; its status file is not.
+  now=""
+  if [[ "$SID" =~ ^local_[0-9a-f-]+$ ]]; then
+    now=$(/usr/bin/python3 - "$HOME_DIR/state/running/$SID.json" <<'PYNOW'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        v = json.load(f)["account"]
+except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+    v = None
+if isinstance(v, str):
+    print(v)
+PYNOW
+)
+  fi
+  echo "now: ${now:-${CC_ACCOUNT:-default}}"; exit 0
 fi
 # The id becomes a file name under state/restart: nothing but what the app itself generates.
 [[ "$SID" =~ ^local_[0-9a-f-]+$ ]] || { echo "refusing: CLAUDE_CODE_HOST_SESSION_ID is not a session id" >&2; exit 1; }
 /usr/bin/python3 - "$HOME_DIR" "$SID" "$1" <<'EOF'
-import json, os, sys, tempfile
+import fcntl, json, os, sys, tempfile, time
 home, sid, name = sys.argv[1:]
 try:
     cfg = json.load(open(os.path.join(home, "accounts.json"), encoding="utf-8"))
@@ -156,9 +171,23 @@ if name != "default":
     key = accounts[name].get("tokenKey")
     if not key or not has_token(key):
         sys.exit(f"account {name} has no token in the token store; this session was not moved")
+    # Same rule as acct() in logic.js: after a fresh failed check the app keeps the chat off this account.
+    try:
+        with open(os.path.join(home, "state/limits.json"), encoding="utf-8") as f:
+            last = json.load(f)[name]
+        error = last.get("error")
+        fresh = time.time() * 1000 - last["at"] < 30 * 60 * 1000
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError):
+        error = None
+    if error and fresh and error not in ("TypeError", "TimeoutError", "AbortError"):
+        sys.exit(f"account {name} failed its last check ({error}); this session was not moved")
 
 p = os.path.join(home, "state/overrides.json")
 os.makedirs(os.path.join(home, "state/restart"), exist_ok=True)
+# overrides.json holds every chat's pick and is rewritten whole: of two writers at once one would lose its pick.
+# remember() in logic.js takes the same lock; it goes with this process.
+lock = os.open(os.path.join(home, "state/overrides.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(lock, fcntl.LOCK_EX)
 mode = 0o600
 try:
     with open(p, encoding="utf-8") as f:
@@ -171,6 +200,7 @@ except FileNotFoundError:
 except (OSError, UnicodeError, ValueError) as e:
     # Rewriting it from {} would wipe every other session's choice.
     sys.exit(f"cannot read {p}: {e}; left as it is, this session was not moved")
+asked = int(time.time() * 1000)
 o[sid] = name
 target = os.path.realpath(p)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".overrides.json.")
@@ -182,6 +212,51 @@ try:
 except (OSError, UnicodeError) as e:
     if os.path.exists(tmp): os.unlink(tmp)
     sys.exit(f"cannot write {p}: {e}")
+os.close(lock)
 open(os.path.join(home, "state/restart", sid), "w").close()
-print(f"this session -> {name} ({accounts[name].get('label', name)}); it restarts on it as soon as it is idle")
+done = f"this session -> {name} ({accounts[name].get('label', name)})"
+running = os.path.join(home, "state/running")
+# An app without status files cannot answer.
+if not os.path.isdir(running):
+    print(f"{done}; it restarts on it as soon as it is idle")
+    sys.exit(0)
+
+def answer():
+    try:
+        with open(os.path.join(running, sid + ".json"), encoding="utf-8") as f:
+            s = json.load(f)
+        return s if s["wanted"] == name and s["at"] >= asked else None
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+        return None  # not there yet, or half written
+
+WHY = {
+    "busy": "the chat is busy",
+    "login": "the subscription refuses its login",
+    "no-token": "the subscription has no saved login",
+    "no-answer": "the chat has not answered",
+    "no-process": "the chat is not running",
+    "phone-link": "Remote Control is on",
+    "error": "the move failed",
+}
+deadline = time.monotonic() + 8
+phase = None
+while time.monotonic() < deadline:
+    s = answer()
+    phase = s.get("phase") if s else phase
+    if phase in ("on", "waiting", "refused"):
+        break
+    time.sleep(0.2)
+if phase == "on":
+    print(f"{done}; it runs on it now")
+elif phase in ("waiting", "refused"):
+    why = WHY.get(s.get("code"), s.get("code"))
+    if s.get("detail"):
+        why = f"{why} ({s['detail']})"
+    if phase == "refused":
+        sys.exit(f"not moved to {name}: {why}; this session stays on {s.get('account')}")
+    print(f"{done}; waiting: {why}")
+elif phase == "moving":
+    print(f"{done}; it is moving now")
+else:
+    print(f"{done}; the app has not answered yet")
 EOF

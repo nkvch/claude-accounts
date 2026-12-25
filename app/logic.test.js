@@ -3,6 +3,8 @@ const assert = require("node:assert");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { spawn } = require("child_process");
+const { once } = require("events");
 
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "acct-home-"));
 const SESSIONS = fs.mkdtempSync(path.join(os.tmpdir(), "acct-sessions-"));
@@ -495,6 +497,29 @@ test("an entry with an error and old numbers is never picked, and the session fa
   assert.strictEqual(run("pinned", state).CC_ACCOUNT, "bk");
 });
 
+// Catches: the app's own write of a pick wiping one that `acct` is writing at that moment, or the app standing still.
+test("remembering a pick waits for a chat that is writing its own", async () => {
+  write("state/overrides.json", { parent: "cr" });
+  child("child", "parent");
+  const other = spawn("/usr/bin/python3", ["-uc", `
+import fcntl, json, os, sys
+lock = os.open(sys.argv[1] + "/overrides.lock", os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(lock, fcntl.LOCK_EX)
+o = json.load(open(sys.argv[1] + "/overrides.json"))
+print("held")
+sys.stdin.readline()
+json.dump({**o, "other": "bk"}, open(sys.argv[1] + "/overrides.json", "w"))
+`, path.join(HOME, "state")]);
+  const closed = once(other, "close");
+  await once(other.stdout, "data");
+  run("child", { chosen: new Map() });
+  assert.deepStrictEqual(overrides(), { parent: "cr" }, "the start went on, the pick waits");
+  other.stdin.end("\n");
+  await closed;
+  while (!overrides().child) await new Promise((r) => setTimeout(r, 5));
+  assert.deepStrictEqual(overrides(), { parent: "cr", other: "bk", child: "cr" });
+});
+
 test("a broken overrides.json is not overwritten, and the new chat is still placed", () => {
   const garbage = '{"other-session": "bk", "half';
   write("state/overrides.json", garbage);
@@ -635,4 +660,163 @@ test("writeAtomic: a symlink planted at a guessable temp name is not written thr
   } finally { Date.now = realNow; }
   assert.strictEqual(fs.readFileSync(victim, "utf8"), "keep");
   assert.strictEqual(fs.readFileSync(f, "utf8"), "new");
+});
+
+// Catches: a move choosing another account than a start would, so a moved chat comes back different after a restart.
+test("the start and the move choose the same account, also for a subscription whose last check failed", () => {
+  for (const autoPlace of [true, false]) {
+    config({ autoPlace });
+    write("state/overrides.json", { s1: "cr" });
+    write("state/limits.json", { cr: { error: "HTTP 401", at: Date.now() }, bk: good() });
+    const state = { chosen: new Map() };
+    const env = run("s1", state);
+    const moved = logic.target(state, "s1");
+    assert.strictEqual(moved.account, env.CC_ACCOUNT ?? "default");
+    assert.strictEqual(moved.account, autoPlace ? "bk" : "default");
+    assert.strictEqual(moved.wanted, "cr");
+    assert.deepStrictEqual(moved.unavailable, { code: "login", detail: "HTTP 401" });
+  }
+});
+
+// Catches: a borrowed chat losing Remote Control (no organisation) or keeping the desktop's identity.
+test("a borrowed start keeps the organisation id, drops the rest of the desktop identity, asks only for inference", () => {
+  write("state/overrides.json", { s1: "cr" });
+  const env = { ...desktopEnv(), CLAUDE_CODE_ORGANIZATION_UUID: "org-1", CLAUDE_CODE_ACCOUNT_UUID: "acc-1", CLAUDE_CODE_OAUTH_SCOPES: "user:profile" };
+  logic.acct({ chosen: new Map() }, "s1", "/tmp/proj", env);
+  assert.strictEqual(env.CLAUDE_CODE_ORGANIZATION_UUID, "org-1");
+  assert.strictEqual(env.CLAUDE_CODE_OAUTH_SCOPES, "user:inference");
+  assert.strictEqual(env.CLAUDE_CODE_ACCOUNT_UUID, undefined);
+  assert.strictEqual(env.CLAUDE_CODE_USER_EMAIL, undefined);
+});
+
+// Catches: accounts with a host of their own taken for interchangeable, or the plan's name alone forcing a restart.
+test("accounts differ in settings by what they set besides the plan's name", () => {
+  const plan = (CLAUDE_CODE_SUBSCRIPTION_TYPE, more) => ({ env: { CLAUDE_CODE_SUBSCRIPTION_TYPE, ...more } });
+  config({ accounts: { max: plan("max"), pro: plan("pro"), proxied: plan("max", { ANTHROPIC_BASE_URL: "http://proxy.test" }) } });
+  const [desktop, max, pro, proxied] = ["default", "max", "pro", "proxied"].map((n) => logic.settingsOf(n));
+  assert.deepStrictEqual([max, pro], [desktop, desktop]);
+  assert.notStrictEqual(proxied, desktop);
+});
+
+// Catches: the pick made on the new-chat page going to a scheduled run, an agent's chat or one started from the phone,
+// which have no record yet either.
+test("only a start from the new-chat page takes the noted pick, the others leave it for the person's chat", () => {
+  const next = require("./next.js");
+  config({ autoPlace: false, rules: [{ folder: "/tmp/proj", account: "cr" }] });
+  next.note(HOME, { sid: "local_a1", name: "bk", now: Date.now() });
+  const person = { unattended: false, options: {} };
+  const start = (sid, arg) => {
+    const env = desktopEnv();
+    logic.acct({ chosen: new Map() }, sid, "/tmp/proj", env, arg);
+    return env.CC_ACCOUNT;
+  };
+  const others = [
+    { unattended: false, options: { scheduledTaskId: "t" } },
+    { unattended: false, options: { spawnedFrom: { sessionId: "local_b" } } },
+    { unattended: false, options: {}, existingSession: {} },
+    { unattended: false, options: {}, dispatchParent: { sideSessionAuthorized: true } },
+    { unattended: false, options: {}, remoteControlSpawn: {} },
+    { unattended: false, options: { remoteControlDescendant: true } },
+    undefined,
+  ];
+  others.forEach((arg, i) => assert.strictEqual(start(`local_c${i}`, arg), "cr", `start ${i}`));
+  // The person's chat takes it, over the folder rule.
+  assert.strictEqual(start("local_d1", person), "bk");
+  assert.strictEqual(overrides().local_d1, "bk");
+});
+
+const next = require("./next.js");
+const startOn = (sid, start, cwd = "/tmp/proj", state = { chosen: new Map() }) => {
+  const env = desktopEnv();
+  logic.acct(state, sid, cwd, env, start);
+  return env.CC_ACCOUNT;
+};
+const personStarts = { unattended: false, options: {} };
+
+// Catches: the page's hidden process not taking the pick, or a start nobody is known to sit at taking it.
+test("a hidden start of the new-chat page takes the noted pick, a start without the unattended field does not", () => {
+  config({ autoPlace: false });
+  next.note(HOME, { sid: "local_a1", name: "bk", now: Date.now() });
+  assert.strictEqual(startOn("local_a2", { options: {} }), undefined);
+  assert.strictEqual(startOn("local_a3", { hiddenPrewarm: true, options: {} }), "bk");
+});
+
+// Catches: the pick of a chat that already exists going to the next new chat too.
+test("a pick noted for a chat that has become a real one is not taken by the next new chat", () => {
+  config({ autoPlace: false });
+  next.note(HOME, { sid: "local_a1", name: "bk", now: Date.now() });
+  record("local_a1", Date.now());
+  assert.strictEqual(startOn("local_a2", personStarts), undefined);
+});
+
+// Catches: a running chat moved to, or reported as, another account than its start wanted.
+test("without an override, a move targets what the chat's start wanted, not the fallback or the default", () => {
+  config({ autoPlace: false, rules: [{ folder: "/tmp/proj", account: "cr" }] });
+  write("state/limits.json", { cr: { error: "HTTP 401", at: Date.now() } });
+  const state = { chosen: new Map() };
+  assert.strictEqual(startOn("local_a1", undefined, "/tmp/proj", state), undefined);
+  write("state/limits.json", { cr: good() });
+  const { wanted, account } = logic.target(state, "local_a1");
+  assert.deepStrictEqual([wanted, account], ["cr", "cr"]);
+});
+
+// Catches: a subscription blocked by a check that never reached the server (the Mac just woke), or by an old refusal.
+test("a network error of the check, and a day-old refusal, do not block the picked subscription", () => {
+  const failures = [
+    { error: "TypeError", at: Date.now() },
+    { error: "TimeoutError", at: Date.now() },
+    { error: "AbortError", at: Date.now() },
+    { error: "HTTP 401", at: Date.now() - DAY },
+  ];
+  write("state/overrides.json", { local_a1: "cr" });
+  for (const failed of failures) {
+    write("state/limits.json", { cr: failed, bk: good() });
+    assert.strictEqual(startOn("local_a1"), "cr", failed.error);
+  }
+});
+
+// Takes the overrides lock from another process, as `acct` does; "busy" when it cannot.
+const lockProbe = () => spawnSync("/usr/bin/python3", ["-c", `
+import fcntl, os, sys
+lock = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("busy")
+else:
+    print("free")
+`, path.join(HOME, "state/overrides.lock")], { encoding: "utf8" }).stdout.trim();
+
+// Catches: the lock kept after the write, so `acct` hangs on its next pick.
+test("after a pick is written another process can take the lock at once", () => {
+  write("state/overrides.json", {});
+  startOn("local_a1");
+  assert.strictEqual(overrides().local_a1, "cr");
+  assert.strictEqual(lockProbe(), "free");
+});
+
+// Catches: a stuck lock holder freezing the app, or the pick being lost or waiting for ever behind it.
+test("a lock that is never released neither blocks the start nor loses the pick", async (t) => {
+  write("state/overrides.json", {});
+  // Lets go by itself after a while, so that a start that blocks on the lock fails here instead of hanging.
+  const holder = spawn("/usr/bin/python3", ["-uc", `
+import fcntl, os, select, sys
+lock = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(lock, fcntl.LOCK_EX)
+print("held")
+select.select([sys.stdin], [], [], 20)
+`, path.join(HOME, "state/overrides.lock")]);
+  const closed = once(holder, "close");
+  await once(holder.stdout, "data");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    startOn("local_a1");
+    assert.strictEqual(overrides().local_a1, undefined, "the start went on, the pick waits");
+    for (let i = 0; i < 10000 && !overrides().local_a1; i++) t.mock.timers.tick(1000);
+    assert.strictEqual(overrides().local_a1, "cr");
+    assert.strictEqual(lockProbe(), "busy", "written while the other process still holds the lock");
+  } finally {
+    holder.stdin.end();
+    await closed;
+  }
 });

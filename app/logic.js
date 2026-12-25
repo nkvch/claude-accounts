@@ -12,15 +12,18 @@ const HOME = process.env.CLAUDE_ACCOUNTS_HOME || path.join(os.homedir(), ".claud
 const LOG = path.join(HOME, "state/hook.log");
 const LIMITS = path.join(HOME, "state/limits.json");
 const OVERRIDES = path.join(HOME, "state/overrides.json");
+const OVERRIDES_LOCK = path.join(HOME, "state/overrides.lock");
 
+const SID = /^local_[0-9a-f-]+$/; // a session id of the app, safe as a file name
 const NEW_SESSION_MS = 30 * 60 * 1000; // a record younger than this is a new chat
 const LIMITS_FRESH_MS = 30 * 60 * 1000; // older numbers are not trusted for a choice
 const MAX_FIVE = 90; // percent used: above this a subscription is not picked
 const MAX_SEVEN = 95;
 
-// Identity the desktop stamps for its own account; wrong for a borrowed token.
+// Identity the desktop stamps for its own account; wrong for a borrowed token. The organisation id stays:
+// without it Remote Control does not ask for the desktop's login.
 const DESKTOP_IDENTITY = [
-  "CLAUDE_CODE_ACCOUNT_UUID", "CLAUDE_CODE_USER_EMAIL", "CLAUDE_CODE_ORGANIZATION_UUID",
+  "CLAUDE_CODE_ACCOUNT_UUID", "CLAUDE_CODE_USER_EMAIL",
   "CLAUDE_CODE_ACCOUNT_TAGGED_ID", "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
   "CLAUDE_CODE_SESSION_ACCESS_TOKEN", "CLAUDE_CODE_RATE_LIMIT_TIER",
   "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH",
@@ -135,9 +138,35 @@ function record(cfg, sessionId) {
   return readJson(path.join(root, cfg.sessionStore, `${sessionId}.json`), undefined);
 }
 
-// A broken overrides.json is left alone: rewriting it from {} would wipe every other session's choice.
+const O_EXLOCK = 0x20; // macOS open(2): the flock(2) lock `acct` takes too; it goes with the process that holds it
+const LOCK_RETRY_MS = 20;
+const LOCK_TRIES = 100; // 2 s; `acct` holds it for a few milliseconds
+
+// overrides.json holds every chat's pick and is rewritten whole: of two writers at once one would lose its pick.
+// The app's main thread never waits for the other one: a taken lock is tried again from a timer.
+function withOverridesLock(write, tries = LOCK_TRIES) {
+  const { O_RDWR, O_CREAT, O_NONBLOCK } = fs.constants;
+  let fd;
+  try {
+    fd = fs.openSync(OVERRIDES_LOCK, O_RDWR | O_CREAT | O_NONBLOCK | O_EXLOCK, 0o600);
+  } catch (e) {
+    if (e.code === "EAGAIN" && tries > 0) {
+      setTimeout(withOverridesLock, LOCK_RETRY_MS, write, tries - 1);
+      return;
+    }
+    log(`overrides.json: written without its lock (${e.message})`);
+  }
+  try { write(); } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
 function remember(sessionId, name) {
+  withOverridesLock(() => rememberLocked(sessionId, name));
+}
+
+// A broken overrides.json is left alone: rewriting it from {} would wipe every other session's choice.
+function rememberLocked(sessionId, name) {
   const cur = readObject(OVERRIDES);
+  if (cur.value?.[sessionId]) return; // picked by the person while the lock was taken
   if (cur.broken) { log(`overrides.json is unreadable (${cur.broken}); not remembering ${sessionId} -> ${name}, file left as it is`); return; }
   try { writeAtomic(OVERRIDES, JSON.stringify({ ...(cur.value || {}), [sessionId]: name }, null, 1)); }
   catch (e) { log(`overrides.json: cannot save ${sessionId} -> ${name}: ${e.message}`); }
@@ -168,9 +197,22 @@ const autoPlace = (cfg) => {
   return v !== false;
 };
 
-function pick(state, cfg, sessionId, cwd) {
+// `start` is the app's argument of the start: a new chat has no record yet, so only this tells who starts it.
+// True for the new-chat page: its hidden process, or a person's own first message.
+function fromNewChatPage(start) {
+  if (!start || start.existingSession || start.options?.scheduledTaskId || start.options?.spawnedFrom) return false;
+  if (start.remoteControlSpawn !== undefined || start.options?.remoteControlDescendant === true) return false; // from the phone
+  return start.hiddenPrewarm === true || (start.unattended === false && !start.dispatchParent?.sideSessionAuthorized);
+}
+
+function pick(state, cfg, sessionId, cwd, start) {
   const overrides = readJson(OVERRIDES, {});
   if (overrides[sessionId]) return { name: overrides[sessionId], why: "override" };
+  const noted = fromNewChatPage(start) ? inheritPick(cfg, sessionId) : undefined;
+  if (noted) {
+    remember(sessionId, noted);
+    return { name: noted, why: "picked on the new-chat page" };
+  }
   const rec = record(cfg, sessionId);
   // A sub-session runs on its parent's subscription; remembered, so it keeps it after a restart.
   // What the parent wants, not the fallback it was moved to meanwhile; "default" is never
@@ -199,6 +241,55 @@ function pick(state, cfg, sessionId, cwd) {
   return { name: "default", why: "default" };
 }
 
+// The pick made on the new-chat page, for the chat that page turns into (next.js).
+function inheritPick(cfg, sessionId) {
+  try {
+    return require("./next.js").inherit(HOME, { sid: sessionId, isReal: (id) => record(cfg, id) !== undefined, now: Date.now() });
+  } catch (e) {
+    log(`new-chat pick: ${e.message}`);
+    return undefined;
+  }
+}
+
+function tokenFor(name, cfg = config()) {
+  const key = cfg.accounts?.[name]?.tokenKey;
+  return key ? envValue(key) : undefined;
+}
+
+// What an account sets in a process besides its login, as a text to compare. The plan's name only labels it.
+exports.settingsOf = (name, cfg = config()) => {
+  const { CLAUDE_CODE_SUBSCRIPTION_TYPE, ...own } = name === "default" ? {} : { ...cfg.tokenEnv, ...cfg.accounts?.[name]?.env };
+  return JSON.stringify(Object.entries(own).sort());
+};
+
+// The account a chat that wants `wanted` is started on, and whether a move can go there. `unavailable` says why
+// that is not `wanted`: a subscription whose last check failed (e.g. its org turned Claude Code off) would
+// only error out, so the best working one (the desktop login when `autoPlace` is off) serves meanwhile.
+// The override stays, for when it is back.
+function choose(cfg, wanted) {
+  let name = wanted;
+  let unavailable;
+  const failed = readJson(LIMITS, {})[wanted];
+  // A network error of the probe (TypeError = fetch failed, e.g. right after the Mac wakes) says nothing about the account.
+  const transient = ["TypeError", "TimeoutError", "AbortError"].includes(failed?.error);
+  if (wanted !== "default" && failed?.error && !transient && Date.now() - failed.at < LIMITS_FRESH_MS) {
+    unavailable = { code: "login", detail: failed.error };
+    name = (autoPlace(cfg) ? best(cfg) : undefined)?.name ?? "default";
+  }
+  const token = name === "default" ? undefined : tokenFor(name, cfg);
+  if (name !== "default" && !token) {
+    unavailable ??= { code: "no-token", detail: "" };
+    name = "default";
+  }
+  return { account: name, wanted, token, unavailable };
+}
+
+// What a running chat wants and gets now: the person's pick, else what its start wanted.
+exports.target = (state, sessionId) => {
+  const wanted = readJson(OVERRIDES, {})[sessionId] ?? state.wanted?.get(sessionId) ?? state.chosen.get(sessionId) ?? "default";
+  return choose(config(), wanted);
+};
+
 // The desktop login's own token, as it shows up in a session's env. A subscription's token is never taken for it.
 exports.noteDesktopToken = (state, token) => {
   if (!token) return token;
@@ -208,7 +299,7 @@ exports.noteDesktopToken = (state, token) => {
 };
 
 // Called right after the session env is built; mutates env.
-exports.acct = (state, sessionId, cwd, env) => {
+exports.acct = (state, sessionId, cwd, env, start) => {
   // Where the code and the config are, for the session's own tools (`acct`, the Subscriptions pane).
   env.CLAUDE_ACCOUNTS_APP = DIR;
   env.CLAUDE_ACCOUNTS_HOME = HOME;
@@ -217,33 +308,26 @@ exports.acct = (state, sessionId, cwd, env) => {
   delete env.CC_ACCOUNT;
   const cfg = config();
   exports.noteDesktopToken(state, env.CLAUDE_CODE_OAUTH_TOKEN);
-  let { name, why } = pick(state, cfg, sessionId, cwd);
-  (state.wanted ??= new Map()).set(sessionId, name);
-  // A subscription whose last check failed (e.g. its org turned Claude Code off) would only
-  // error out; run on the best working one (the desktop login when `autoPlace` is off) meanwhile.
-  // The override stays, for when it is back.
-  const failed = readJson(LIMITS, {})[name];
-  // A network error of the probe (TypeError = fetch failed, e.g. right after the Mac wakes) says nothing about the account.
-  const transient = ["TypeError", "TimeoutError", "AbortError"].includes(failed?.error);
-  if (name !== "default" && failed?.error && !transient && Date.now() - failed.at < LIMITS_FRESH_MS) {
-    const top = autoPlace(cfg) ? best(cfg) : undefined;
-    why = `${name} unavailable (${failed.error}), using ${top ? top.name : "default"}; was ${why}`;
-    name = top ? top.name : "default";
-  }
-  const acct = cfg.accounts?.[name];
-  const token = acct?.tokenKey ? envValue(acct.tokenKey) : undefined;
-  if (name === "default" || !token) {
+  const picked = pick(state, cfg, sessionId, cwd, start);
+  (state.wanted ??= new Map()).set(sessionId, picked.name);
+  const choice = choose(cfg, picked.name);
+  const { account: name, unavailable } = choice;
+  let { why } = picked;
+  if (unavailable?.code === "login") why = `${picked.name} unavailable (${unavailable.detail}), using ${name}; was ${why}`;
+  if (name === "default") {
     state.chosen.set(sessionId, "default");
-    log(`${sessionId} -> default (${name === "default" ? why : `wanted ${name}, no token`}) cwd=${cwd}`);
-    return;
+    log(`${sessionId} -> default (${unavailable?.code === "no-token" ? `wanted ${picked.name}, no token` : why}) cwd=${cwd}`);
+    return choice;
   }
   for (const k of DESKTOP_IDENTITY) delete env[k];
+  env.CLAUDE_CODE_OAUTH_SCOPES = "user:inference";
   // A setup-token cannot read its own plan, so without these the CLI treats the plan as unknown.
-  Object.assign(env, cfg.tokenEnv || {}, acct.env || {});
-  env.CLAUDE_CODE_OAUTH_TOKEN = token;
+  Object.assign(env, cfg.tokenEnv || {}, cfg.accounts[name].env || {});
+  env.CLAUDE_CODE_OAUTH_TOKEN = choice.token;
   env.CC_ACCOUNT = name;
   state.chosen.set(sessionId, name);
   log(`${sessionId} -> ${name} (${why}) cwd=${cwd}`);
+  return choice;
 };
 
 // One 1-token Haiku call per subscription; the numbers come from its rate-limit headers.
@@ -334,6 +418,8 @@ exports.refreshLimits = async (state) => {
 exports.log = log;
 exports.readObject = readObject;
 exports.writeAtomic = writeAtomic;
+exports.SID = SID;
 exports.best = best;
+exports.tokenFor = tokenFor;
 exports.config = config;
 exports.PROBE_RETRY_MS = PROBE_RETRY_MS; // tests shorten the pauses

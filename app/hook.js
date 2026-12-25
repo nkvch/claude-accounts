@@ -7,11 +7,15 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const tokens = require("./tokens.js");
+const swapping = require("./swap.js");
+const moving = require("./move.js");
 
 const HOME = process.env.CLAUDE_ACCOUNTS_HOME || path.join(os.homedir(), ".claude-accounts");
 const RESTART = path.join(HOME, "state/restart"); // one empty file per session to restart
+const RUNNING = path.join(HOME, "state/running"); // what each chat runs on, for the pane and `acct`
 const state = { chosen: new Map(), desktopToken: undefined }; // chosen: session id -> account
 const REFRESH_MS = 10 * 60 * 1000;
+const PUSH_TIMEOUT_MS = 5000; // also for reading the desktop login before a push of it; `acct` waits 8 s for the status
 const RESTART_GIVE_UP_MS = 30 * 60 * 1000;
 
 function logic() {
@@ -86,16 +90,44 @@ function watchAccounts() {
   accountsMtime = m;
 }
 
+const swapper = swapping.create({ chosen: state.chosen, tokenFor: (name) => logic().tokenFor(name),
+  settingsOf: (name) => logic().settingsOf(name), log, timeoutMs: PUSH_TIMEOUT_MS,
+  inPlace: () => logic().config().moveInPlace !== false }); // the way back without a rebuild
+const mover = moving.createMover({
+  running: RUNNING, swapper, chosen: state.chosen, log,
+  manager: () => globalThis.__ccManager,
+  target: (sid) => logic().target(state, sid),
+  note: (sid, name) => {
+    try { require("./next.js").note(HOME, { sid, name, now: Date.now() }); } catch (e) { log(`new-chat pick: ${e.message}`); }
+  },
+  writeAtomic: (...a) => logic().writeAtomic(...a),
+});
+const startToken = new Map(); // session id -> the desktop's token in this start's env, for the app's token keeper
+
 // Called right after the session env is built. Returns nothing; mutates env.
-globalThis.__ccAcct = (sessionId, cwd, env) => {
+globalThis.__ccAcct = (sessionId, cwd, env, start) => {
   try {
-    logic().acct(state, sessionId, cwd, env);
+    const own = env.CLAUDE_CODE_OAUTH_TOKEN;
+    const choice = logic().acct(state, sessionId, cwd, env, start);
+    startToken.set(sessionId, own && own === state.desktopToken ? own : undefined);
+    const u = choice.unavailable;
+    mover.status(sessionId, { account: choice.account, wanted: choice.wanted, phase: u ? "refused" : "on", code: u?.code, detail: u?.detail }, Date.now());
   } catch (e) {
     log(`error ${sessionId}: ${e && e.stack}`);
   }
   // logic.js runs from inside the app's archive here; the session's tools (`acct`, the plugin) need the repo's app/ folder.
   if (globalThis.__ccAppDir) env.CLAUDE_ACCOUNTS_APP = globalThis.__ccAppDir;
   if (Date.now() - lastRefresh > REFRESH_MS) refresh();
+};
+
+// The app's token-keeper call goes through here (patch.js): see swap.js.
+globalThis.__ccTrack = (sessionId, env, keeper, stream, opts) => {
+  try {
+    return swapper.track(sessionId, env, keeper, stream, opts, startToken.get(sessionId));
+  } catch (e) {
+    log(`track ${sessionId}: ${e && e.stack}`);
+    return globalThis.__ccAcctOv(sessionId) ? undefined : keeper.trackCliOAuthToken(stream, opts);
+  }
 };
 
 // True when the session runs on a borrowed token: the desktop must not push
@@ -140,56 +172,78 @@ function logStoreError(msg) {
   log(`store: ${msg}`);
 }
 
-// A switch of subscription (`acct`, the pane's "Move chat here") leaves a request file; the
-// session's process is restarted the app's own quiet way (__ccRestart, captured by the patch:
-// the path it uses to apply a new output style), which waits until the session is idle and
-// keeps what was typed. The new process starts on the new subscription.
+// A switch of subscription (`acct`, the pane's "Move chat here") leaves a request file. With the app's session
+// manager (__ccManager, from the patch) move.js pushes the new login into the running process. Without it the
+// process is restarted the app's own quiet way (__ccRestart, the path it uses to apply a new output style),
+// which waits until the session is idle and keeps what was typed.
 // __ccRestart only answers true/false; __ccRestartWhy (same patch) says why it was false.
 const retry = new Map(); // session id -> { fails, until }: respawn that throws is not retried every second
 const RETRY_BASE_MS = 5000;
 const RETRY_MAX_MS = 10 * 60 * 1000;
-let restarting = false;
-async function restartPending() {
-  if (restarting) return;
-  restarting = true;
+const restarting = new Set(); // one run per chat; chats do not wait for each other
+
+async function restartOne(sid, file) {
+  if (restarting.has(sid)) return;
+  restarting.add(sid);
   try {
-    let files = [];
-    try { files = fs.readdirSync(RESTART); } catch { return; }
-    for (const sid of files) {
-      const file = path.join(RESTART, sid);
-      try {
-        if (!globalThis.__ccRestart) return;
-        const wait = retry.get(sid);
-        if (wait && Date.now() < wait.until) continue;
-        const age = Date.now() - fs.statSync(file).mtimeMs;
-        let done;
-        try {
-          done = await globalThis.__ccRestart(sid);
-        } catch (e) {
-          const fails = (wait ? wait.fails : 0) + 1;
-          const delay = Math.min(RETRY_BASE_MS * 2 ** (fails - 1), RETRY_MAX_MS);
-          retry.set(sid, { fails, until: Date.now() + delay });
-          log(`restart ${sid}: respawn failed (${fails}x), next try in ${Math.round(delay / 1000)} s: ${e && e.message}`);
-          continue;
-        }
-        if (done) {
-          retry.delete(sid);
-          fs.rmSync(file, { force: true });
-          log(`${sid} restarted onto its new subscription`);
-        } else if (age > RESTART_GIVE_UP_MS) {
-          retry.delete(sid);
-          fs.rmSync(file, { force: true });
-          let why = "unknown";
-          try { why = globalThis.__ccRestartWhy?.(sid) ?? why; } catch (e) { why = `unknown (${e.message})`; }
-          log(`${sid} restart given up after ${Math.round(age / 60000)} min, reason: ${why}; the next app start applies it`);
-        }
-      } catch (e) {
-        log(`restart ${sid}: ${e.message}`);
-      }
+    const wait = retry.get(sid);
+    if (wait && Date.now() < wait.until) return;
+    const age = Date.now() - fs.statSync(file).mtimeMs;
+    let done;
+    try {
+      done = await globalThis.__ccRestart(sid);
+    } catch (e) {
+      const fails = (wait ? wait.fails : 0) + 1;
+      const delay = Math.min(RETRY_BASE_MS * 2 ** (fails - 1), RETRY_MAX_MS);
+      retry.set(sid, { fails, until: Date.now() + delay });
+      log(`restart ${sid}: respawn failed (${fails}x), next try in ${Math.round(delay / 1000)} s: ${e && e.message}`);
+      return;
+    }
+    if (done) {
+      retry.delete(sid);
+      fs.rmSync(file, { force: true });
+      log(`${sid} restarted onto its new subscription`);
+    } else if (age > RESTART_GIVE_UP_MS) {
+      retry.delete(sid);
+      fs.rmSync(file, { force: true });
+      let why = "unknown";
+      try { why = globalThis.__ccRestartWhy?.(sid) ?? why; } catch (e) { why = `unknown (${e.message})`; }
+      log(`${sid} restart given up after ${Math.round(age / 60000)} min, reason: ${why}; the next app start applies it`);
     }
   } finally {
-    restarting = false;
+    restarting.delete(sid);
   }
+}
+
+async function restartPending() {
+  let entries = [];
+  try { entries = fs.readdirSync(RESTART, { withFileTypes: true }); } catch { return; }
+  const { SID } = logic();
+  await Promise.all(entries.filter((e) => e.isFile() && SID.test(e.name)).map(async ({ name: sid }) => {
+    const file = path.join(RESTART, sid);
+    try {
+      if (globalThis.__ccManager?.sessions) await mover.step(sid, file);
+      else if (globalThis.__ccRestart) await restartOne(sid, file);
+    } catch (e) {
+      if (e.code !== "ENOENT") log(`restart ${sid}: ${e.message}`);
+    }
+  }));
+}
+
+// The pick is acted on at once, not at the next tick; the tick stays for what has to wait.
+function watchRequests(run) {
+  try {
+    fs.mkdirSync(RESTART, { recursive: true });
+    fs.watch(RESTART, run).on("error", (e) => log(`restart watch: ${e.message}`));
+  } catch (e) {
+    log(`restart watch: ${e.message}`);
+  }
+}
+
+// Room for a chat the person opens (slots.js), installed once the manager is there.
+function makeRoom() {
+  if (!globalThis.__ccManager) return;
+  try { require("./slots.js").ensure(globalThis.__ccManager, { log }); } catch (e) { log(`slots: ${e.message}`); }
 }
 
 // Remote Control kept across app restarts. The app itself turns Remote Control back on after a restart only when
@@ -442,7 +496,10 @@ async function sayPending() {
 function start() {
   setTimeout(refresh, 5000);
   setInterval(refresh, REFRESH_MS).unref?.();
-  setInterval(() => restartPending().catch((e) => log(`restart: ${e && e.stack}`)), 1000).unref?.();
+  const moves = () => restartPending().catch((e) => log(`restart: ${e && e.stack}`));
+  try { mover.prepare(); } catch (e) { log(`status folder: ${e.message}`); }
+  watchRequests(moves);
+  setInterval(() => { makeRoom(); moves(); }, 1000).unref?.();
   setInterval(watchAccounts, 1000).unref?.();
   setInterval(() => sayPending().catch((e) => log(`say: ${e && e.stack}`)), 500).unref?.();
   setInterval(() => { try { rcSnapshot(); } catch (e) { log(`remote control snapshot: ${e && e.stack}`); } }, 2000).unref?.();
@@ -483,6 +540,12 @@ function start() {
     }).catch((e) => log(`tokens: ${e && e.stack}`));
   } catch (e) {
     log(`tokens setup: ${e.message}`);
+  }
+  try {
+    const { app } = require("electron");
+    require("./newchat.js").start({ app, log, enabled: () => logic().config().newChatPane !== false });
+  } catch (e) {
+    log(`new-chat pane setup: ${e.message}`);
   }
   log("hook loaded");
 }

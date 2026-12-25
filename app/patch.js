@@ -11,7 +11,7 @@ const { execFileSync } = require("child_process");
 
 // Everything that runs inside the patched app is copied into its app.asar (the repo folder is
 // writable by any process of the user, the signed bundle is not). build.sh's stamp covers these too.
-const BUNDLED = ["hook.js", "logic.js", "idle.js", "tokens.js"];
+const BUNDLED = ["hook.js", "logic.js", "idle.js", "tokens.js", "swap.js", "move.js", "slots.js", "newchat.js", "next.js"];
 const BUNDLE_DIR = "cc-accounts";
 
 // Hash of everything that decides what a build looks like: this patcher and the bundled files.
@@ -37,8 +37,15 @@ function hookLoader(appDir) {
     `try{let E=require("electron");E.app.whenReady().then(()=>E.dialog.showErrorBox("Claude Accounts",m))}catch(w){console.error("hook dialog",w)}}`;
 }
 
+// The token-keeper call goes through hook.js (__ccTrack), which picks the account first; without the hook it
+// is the app's own call.
+function patchSpawn(src, { SID, CWD, ENV, START }) {
+  return once(src, /(?<![.\w$])([\w$]+)=this\.deps\.cliOAuthTokenKeeper\(\)\.trackCliOAuthToken\(/,
+    (m, result) => `${result}=(globalThis.__ccAcct?.(${SID},${CWD},${ENV},${START}),globalThis.__ccTrack??((s,e,k,...a)=>k.trackCliOAuthToken(...a)))(${SID},${ENV},this.deps.cliOAuthTokenKeeper(),`, "token keeper");
+}
+
 if (require.main !== module) {
-  module.exports = { stampOf, pickOne, BUNDLED, hookLoader };
+  module.exports = { stampOf, pickOne, BUNDLED, hookLoader, patchSpawn };
   return;
 }
 if (process.argv[2] === "--stamp") { console.log(stampOf(__dirname)); process.exit(0); }
@@ -79,8 +86,10 @@ const [, ENV, SID] = envM;
 const cwdM = s.match(/\{cwd:([\w$]+),model:[^,]*\|\|"default",/);
 if (!cwdM) throw new Error("cwd name not found");
 const CWD = cwdM[1];
-s = once(s, /(?<![.\w$])([\w$]+)=this\.deps\.cliOAuthTokenKeeper\(\)\.trackCliOAuthToken\(/,
-  `$1=(globalThis.__ccAcct?.(${SID},${CWD},${ENV}),globalThis.__ccAcctOv?.(${SID}))?void 0:this.deps.cliOAuthTokenKeeper().trackCliOAuthToken(`, "token keeper");
+// The app's own argument of the start: it tells who is starting the chat.
+const startM = s.match(/async buildStartSdkOptions\(([\w$]+)\)\{let\{sessionId:/);
+if (!startM) throw new Error("start argument name not found");
+s = patchSpawn(s, { SID, CWD, ENV, START: startM[1] });
 // Older bundled CLIs (< 2.1.312) get the token keeper pushed through options.getOAuthToken after the env is built.
 s = once(s, /([\w$]+\.getOAuthToken)=this\.deps\.cliOAuthTokenKeeper\(\)\.trackCliOAuthToken\(/,
   `$1=globalThis.__ccAcctOv?.(${SID})?void 0:this.deps.cliOAuthTokenKeeper().trackCliOAuthToken(`, "token keeper (older CLI)");
@@ -100,7 +109,7 @@ const mgrFile = pickOne(chunks, (f) => /refreshOutputStyles:\(\.\.\.([\w$]+)\)=>
 let m = mgrFile === spawnFile ? s : fs.readFileSync(mgrFile, "utf8");
 m = once(m, /refreshOutputStyles:\(\.\.\.([\w$]+)\)=>this\.refreshOutputStyles\(\.\.\.\1\)/,
   // __ccRestartWhy: refreshOutputStyles answers false for several reasons; this names the first that applies (for the hook's log).
-  `refreshOutputStyles:(globalThis.__ccRestart=(sid)=>this.refreshOutputStyles(sid),globalThis.__ccRestartWhy=(sid)=>{let n=this.sessions.get(sid);return!n?"gone":n.isArchived?"archived":n.sshConfig||n.backend?.kind!=="local"?"not a local session":n.remoteControlEnabled?"remote control on":n.isRunning||n.pendingCycle?"busy":"blocked (input pending, unsaved work or another restart)"},` +
+  `refreshOutputStyles:(globalThis.__ccManager=this,globalThis.__ccRestart=(sid)=>this.refreshOutputStyles(sid),globalThis.__ccRestartWhy=(sid)=>{let n=this.sessions.get(sid);return!n?"gone":n.isArchived?"archived":n.sshConfig||n.backend?.kind!=="local"?"not a local session":n.remoteControlEnabled?"remote control on":n.isRunning||n.pendingCycle?"busy":"blocked (input pending, unsaved work or another restart)"},` +
   // __ccRcLive / __ccRcOn: which sessions have Remote Control on now, and the app's own switch to turn it on
   // (the one the session's toggle uses), so hook.js turns it back on after a restart for exactly those sessions.
   `globalThis.__ccRcLive=()=>[...this.sessions.values()].filter(n=>(n.remoteControlEnabled===!0||n.remoteControlConnecting===!0)&&!n.isArchived).map(n=>n.sessionId),` +
@@ -116,7 +125,7 @@ if (mgrFile === spawnFile) s = m; else fs.writeFileSync(mgrFile, m);
 fs.writeFileSync(spawnFile, s);
 
 // 2b. Pause idle normal sessions after 30 minutes (the server flag says never), except with Remote Control on.
-const idleDefaultFile = pickOne(chunks, (f) => /function [\w$]+\(([\w$]+)\)\{if\(\1\.unused\)\{[^{}]*\}if\(\1\.unattended\)return/.test(read(f)), "idle default chunk");
+const idleDefaultFile = pickOne(chunks, (f) => /function [\w$]+\(([\w$]+)\)\{(?:if\(\1\.(?:unused|unattended)\)(?:\{[^{}]*\}|return [\w$]+;)){2}let/.test(read(f)), "idle default chunk");
 fs.writeFileSync(idleDefaultFile, patchIdleDefault(fs.readFileSync(idleDefaultFile, "utf8"), once));
 const idleConfigFile = pickOne(chunks, (f) => /idleTimeoutMs:[\w$]+=>\{let [\w$]+=[\w$]+===void 0\?void 0:[\w$]+\.held\(/.test(read(f)), "idle config chunk");
 fs.writeFileSync(idleConfigFile, patchIdleConfig(fs.readFileSync(idleConfigFile, "utf8"), once));

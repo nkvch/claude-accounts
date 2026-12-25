@@ -1,13 +1,16 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { Probe } from '../types'
+import type { MovePhase, MoveStatus, Probe } from '../types'
 
 // The patched app (claude-accounts) tells every session where its code and config are
-// (CLAUDE_ACCOUNTS_APP / CLAUDE_ACCOUNTS_HOME) and which subscription it runs on (CC_ACCOUNT;
-// unset = the desktop login).
+// (CLAUDE_ACCOUNTS_APP / CLAUDE_ACCOUNTS_HOME) and which subscription it was started on (CC_ACCOUNT;
+// unset = the desktop login). CC_ACCOUNT is stale after a move; the app's status file is not.
 const PANE = 'subscriptions'
 const TITLE = 'Subscriptions'
+// The row above the message box of a chat with no message yet. The app seats no side pane there until a button
+// of the plugin's own row is pressed, so the subscriptions are offered in the row itself.
+export const DRAFT_ROW = 'above-prompt-draft'
 const where = { app: '', home: '', sid: '' }
 const ACCT = () => `${where.app}/acct`
 const ACCOUNTS = () => `${where.home}/accounts.json`
@@ -16,6 +19,11 @@ const ADD_PY = () => `${where.app}/add_subscription.py`
 const LIMITS = () => `${where.home}/state/limits.json`
 // acct writes this chat's choice here (session id -> account name) before the app restarts the chat on it.
 const OVERRIDES = () => `${where.home}/state/overrides.json`
+// The app writes here what this chat's process runs on and how a move is going.
+const RUNNING = () => `${where.home}/state/running/${where.sid}.json`
+const SESSION_ID = /^local_[0-9a-f-]+$/
+const FOLLOW_EVERY_MS = 300
+const FOLLOW_FOR_MS = 60 * 1000
 export const WATCH_EVERY_MS = 20 * 1000
 // Numbers older than this are shown as not live. Same value as LIMITS_FRESH_MS in app/logic.js, which the plugin cannot import.
 export const LIMITS_FRESH_MS = 30 * 60 * 1000
@@ -35,7 +43,7 @@ const pace = (left: number, timeLeft: number) =>
   left >= timeLeft ? 'success' : left >= timeLeft * 0.7 ? 'warning' : 'error'
 
 const account = atom({ plugin: 'subscriptions', key: 'account' } as const, 'default')
-// The last pick in the dropdown: the chat runs on `account` until its process restarts.
+// The last pick: the chat runs on `account` until the app has moved it.
 const picked = atom({ plugin: 'subscriptions', key: 'picked' } as const, 'default')
 // state/limits.json as last read (by account name), and its text, to see whether the file changed.
 const limits = atom({ plugin: 'subscriptions', key: 'limits' } as const, {})
@@ -54,6 +62,7 @@ const plans = atom({ plugin: 'subscriptions', key: 'plans' } as const, {})
 // How wide each bar is drawn (accounts.json `barScale`): "adaptive" (default) to the plan's size, "independent" every bar full width.
 const barScale = atom({ plugin: 'subscriptions', key: 'barScale' } as const, 'adaptive')
 const autoPlace = atom({ plugin: 'subscriptions', key: 'autoPlace' } as const, '')
+const status = atom({ plugin: 'subscriptions', key: 'status' } as const, null)
 
 // "5 min ago", "3 h ago", "2 d ago"
 const ago = (ms: number) => {
@@ -71,6 +80,148 @@ const when = (ms: number) => {
   return d.toDateString() === new Date().toDateString() ? hm(d) : `${DAYS[d.getDay()]} ${hm(d)}`
 }
 
+// Why a move waits or was refused, by the status file's `code`; `to` was picked, the chat runs on `on`.
+type Words = (to: string, on: string, detail: string) => string
+const tail = (detail: string) => (detail ? `: ${detail}` : '')
+const http = (detail: string) => (detail ? ` (${detail})` : '')
+const WAITING: Record<string, Words> = {
+  busy: to => `Moves to ${to} when this answer ends`,
+  login: (to, on, d) => `${to} refuses its login${http(d)}, trying again. On ${on} for now`,
+  'no-token': (to, on) => `${to} has no saved login yet. On ${on} for now`,
+  'no-answer': to => `This chat has not answered yet, still moving to ${to}`,
+  'no-process': to => `Moves to ${to} once this chat starts`,
+  'phone-link': to => `Moving to ${to} waits while Remote Control is on`,
+  error: (to, _, d) => `Can't move to ${to} yet${tail(d)}`,
+}
+const REFUSED: Record<string, Words> = {
+  busy: (_, on) => `This chat is busy, staying on ${on}`,
+  login: (to, on, d) => `${to} refuses its login${http(d)}, staying on ${on}`,
+  'no-token': (to, on) => `${to} has no saved login, staying on ${on}`,
+  'no-answer': to => `This chat did not answer. It moves to ${to} the next time it starts`,
+  'no-process': (to, on) => `This chat could not start on ${to}, staying on ${on}`,
+  'phone-link': (to, on) => `Moving to ${to} would cut Remote Control, staying on ${on}`,
+  error: (to, on, d) => `Could not move to ${to}${tail(d)}. Staying on ${on}`,
+}
+
+// The line under "This chat runs on", or null when the chat runs on what was picked.
+function moveLine(s: MoveStatus | null, wanted: string, runs: string, nameOf: (k: string) => string) {
+  const to = nameOf(wanted)
+  // The file speaks of the pick it knows; a newer pick is still on its way.
+  if (s?.wanted === wanted) {
+    if (s.phase === 'on') return null
+    if (s.phase !== 'moving') {
+      const words = (s.phase === 'waiting' ? WAITING : REFUSED)[s.code]
+      const why = s.detail || s.code
+      const other = s.phase === 'waiting' ? `${to} has to wait (${why})` : `Not moving to ${to} (${why}), staying on ${nameOf(runs)}`
+      return { kind: s.phase, text: words ? words(to, nameOf(runs), s.detail) : other }
+    }
+  } else if (wanted === runs) return null
+  return { kind: 'moving', text: `Moving to ${to}…` }
+}
+
+const PHASES: readonly string[] = ['on', 'moving', 'waiting', 'refused'] satisfies MovePhase[]
+// Throws on a file that is not a whole status.
+function parseStatus(text: string): MoveStatus {
+  const v: unknown = JSON.parse(text)
+  const o = (v ?? {}) as Record<string, unknown> // every field is checked below
+  const { account: runs, wanted, phase, code, detail } = o
+  if (typeof runs !== 'string' || !runs || typeof wanted !== 'string' || !wanted || typeof phase !== 'string' || !PHASES.includes(phase)) {
+    throw new Error('not a status')
+  }
+  return { account: runs, wanted, phase: phase as MovePhase, code: typeof code === 'string' ? code : '', detail: typeof detail === 'string' ? detail : '' } // phase is one of PHASES
+}
+
+let seenStatus = ''
+// The name of a press `acct` has not answered yet: an older status must not take the pick back.
+let asked = ''
+// Puts the status file into the pane when its text changed (`again` puts it anyway) and returns the
+// last good one; null when this chat never had a readable file.
+async function readStatus($: EngineInterface, again = false): Promise<MoveStatus | null> {
+  if (demo || !SESSION_ID.test(where.sid)) return null
+  try {
+    const text = await $.fs.read(RUNNING())
+    if (typeof text !== 'string') return await read($, status)
+    const s = parseStatus(text)
+    if (again || text !== seenStatus) {
+      seenStatus = text
+      await update($, status, () => s)
+      await update($, account, () => s.account)
+      if (!asked || s.wanted === asked) await update($, picked, () => s.wanted)
+    }
+    return s
+  } catch (err) {
+    $.ui.log(`subscriptions: status file not read: ${String(err)}`, { to: 'debug' })
+    return read($, status)
+  }
+}
+
+// One loop follows a move closely after a press; the 20 s tick takes over when it ends.
+let following: Timer | null = null
+let stepsLeft = 0
+async function followStep($: EngineInterface) {
+  const press = presses
+  const s = await readStatus($)
+  const settled = !asked && (!s || (s.wanted === (await read($, picked)) && (s.phase === 'on' || s.phase === 'refused')))
+  if (press !== presses) return // a newer press is followed by the same loop
+  if (settled || --stepsLeft <= 0) {
+    following?.cancel()
+    following = null
+  }
+}
+function follow($: EngineInterface) {
+  stepsLeft = FOLLOW_FOR_MS / FOLLOW_EVERY_MS
+  following ??= $.clock.every(FOLLOW_EVERY_MS, () => void followStep($))
+}
+
+let presses = 0
+// Runs `acct <name>` and shows the move at once. `latest` is false when a later press has taken over.
+async function runMove($: EngineInterface, name: string) {
+  const press = ++presses
+  const before = await read($, picked)
+  asked = name
+  if ((await read($, labels))[name] !== undefined) await update($, picked, () => name)
+  follow($)
+  const settle = async (moved: boolean) => {
+    asked = ''
+    const s = await readStatus($, true)
+    if (moved) await update($, picked, () => name)
+    else if (s?.wanted !== name) await update($, picked, () => before)
+    return s
+  }
+  try {
+    const run = await $.process.run([ACCT(), name], { timeoutMs: 15000 })
+    const moved = run.exitCode === 0 && run.stdout.includes('->')
+    if (press !== presses) return { run, moved, latest: false, status: null }
+    return { run, moved, latest: true, status: await settle(moved) }
+  } catch (err) {
+    if (press === presses) await settle(false)
+    throw err
+  }
+}
+
+// A press on a subscription, in the pane or in the new chat's row: moves the chat and says how it went.
+async function pickAccount($: EngineInterface, name: string, nameOf: (k: string) => string) {
+  try {
+    const { run, moved, latest, status: s } = await runMove($, name)
+    if (!latest) return
+    if (!moved) $.ui.toast((run.stderr || run.stdout).trim())
+    else if (s?.wanted !== name) $.ui.toast(`${nameOf(name)} is picked, this chat has not moved yet`)
+    else $.ui.toast(moveLine(s, name, s.account, nameOf)?.text ?? `This chat now runs on ${nameOf(name)}`)
+  } catch (err) {
+    $.ui.toast(`Could not switch to ${nameOf(name)}: ${String(err)}`)
+  }
+}
+
+// "12% left" by the tighter of the two limits, or '' when there are no live numbers to go by.
+function leftText(p: Probe | undefined, now: number) {
+  if (p?.error) return "can't check"
+  if (!p || (typeof p.at === 'number' && now - p.at > LIMITS_FRESH_MS)) return ''
+  const windows = [[p.five, p.fiveReset], [p.seven, p.sevenReset]] as const
+  // A window past its reset is over: its old percent says nothing.
+  const used = windows.flatMap(([pct, reset]) => (pct == null || (reset && reset <= now) ? [] : [pct]))
+  return used.length ? `${100 - Math.max(0, Math.min(100, Math.round(Math.max(...used))))}% left` : ''
+}
+
 // The accounts list as last read: when it changes (a subscription added), read the config and the
 // numbers again at once instead of waiting for the next tick.
 let seenAccounts = ''
@@ -86,6 +237,7 @@ async function watchAccounts($: EngineInterface) {
     $.ui.log(`subscriptions: accounts.json not read: ${String(err)}`, { to: 'debug' })
   }
   await readLimits($)
+  await readStatus($)
   await readPick($)
   // Marks that depend on the age of the numbers are worked out while drawing, so draw again on every tick.
   try {
@@ -178,6 +330,7 @@ async function loadConfig($: EngineInterface) {
       await update($, limits, () => ({}))
       await update($, limitsText, () => '')
       await update($, checkedAt, () => 0)
+      seenStatus = ''
     }
     demo = !!d
     const at = (h?: number) => (h == null ? null : Date.now() + h * 3600 * 1000)
@@ -259,9 +412,12 @@ const openPane = ($: EngineInterface) =>
 // Reads this chat's subscription and the shared files and starts the tick; `fresh` is a new chat, not a reloaded plugin.
 async function begin($: EngineInterface, fresh: boolean) {
   await readEnv($)
-  const acct = (await $.env.get('CC_ACCOUNT')) ?? 'default'
-  await update($, account, () => acct)
-  if (fresh) await update($, picked, () => acct)
+  seenStatus = ''
+  if (!(await readStatus($, true))) {
+    const acct = (await $.env.get('CC_ACCOUNT')) ?? 'default'
+    await update($, account, () => acct)
+    if (fresh) await update($, picked, () => acct)
+  }
   if (fresh) void openPane($)
   void load($)
   void readAuto($)
@@ -309,14 +465,37 @@ export const register: Register = on => {
   // Runs locally, without the model, so it works when the current subscription is out of limit.
   on('command.run', { command: 'acct' }, async ($, e) => {
     try {
-      const { exitCode, stdout, stderr } = await $.process.run([ACCT(), ...splitArgs(e.args)], { timeoutMs: 15000 })
-      // "this session -> <name> (<label>); ...": the chat now waits to restart on <name>.
-      const moved = exitCode === 0 ? /->\s+(\S+)/.exec(stdout)?.[1] : undefined
-      if (moved) await update($, picked, () => moved)
+      const argv = splitArgs(e.args)
+      const [name] = argv
+      const isMove = argv.length === 1 && name !== undefined && name !== 'auto' && name !== 'scale'
+      const { stdout, stderr } = isMove ? (await runMove($, name)).run : await $.process.run([ACCT(), ...argv], { timeoutMs: 15000 })
       return { text: (stdout || stderr).trim() }
     } catch (err) {
       return { text: `acct failed: ${String(err)}` }
     }
+  })
+
+  on('ui.render', { component: 'AbovePrompt', requestId: DRAFT_ROW }, async ($, e, next) => {
+    const names = await read($, labels)
+    if (!where.app || Object.keys(names).length < 2) return next(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const nameOf = (k: string) => names[k] ?? k
+    const shown = await read($, picked)
+    const probes = await read($, limits)
+    const now = Date.now()
+    const line = moveLine(await read($, status), shown, await read($, account), nameOf)
+    return (
+      <Box flexDirection="column" gap="xs">
+        <Box flexDirection="row" flexWrap="wrap" alignItems="center" gap="sm">
+          {Object.keys(names).map(k => (
+            <Button key={`draft-${k}`} label={[`${k === shown ? '✓ ' : ''}${nameOf(k)}`, leftText(probes[k], now)].filter(Boolean).join(' · ')}
+              variant="secondary" onPress={() => (k === shown ? openPane($) : pickAccount($, k, nameOf))} />
+          ))}
+          <Button key="draft-details" label="Subscriptions" plain dimColor onPress={() => openPane($)} />
+        </Box>
+        {line && line.kind !== 'moving' && <Text size="footnote" color="warning">{line.text}</Text>}
+      </Box>
+    )
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -355,16 +534,7 @@ export const register: Register = on => {
     const auto = await read($, autoPlace)
 
     const now = Date.now()
-    const moveHere = (name: string) => async () => {
-      try {
-        const { exitCode, stdout, stderr } = await $.process.run([ACCT(), name], { timeoutMs: 15000 })
-        const moved = exitCode === 0 && stdout.includes('->')
-        if (moved) await update($, picked, () => name)
-        $.ui.toast(moved ? `Switching this chat to ${nameOf(name)}: it restarts on it as soon as it is idle.` : (stderr || stdout).trim())
-      } catch (err) {
-        $.ui.toast(`Could not switch to ${nameOf(name)}: ${String(err)}`)
-      }
-    }
+    const moveHere = (name: string) => () => pickAccount($, name, nameOf)
     const flipAuto = async () => {
       if (auto === 'unknown') {
         const why = await readAuto($)
@@ -448,11 +618,15 @@ export const register: Register = on => {
       )
     }
 
+    const line = moveLine(await read($, status), shown, acct, nameOf)
+    // A refused pick will not move by itself, so its card offers Use again instead of saying "next".
+    const refused = line?.kind === 'refused'
+
     // One subscription as a card: its name, plan and note, "this chat" or a Use button, and its limits.
     // The subscription this chat runs on has an orange border; the one picked for it next, while the
     // chat has not moved yet, a blue one; the others a faint one.
     const card = (name: string, body: unknown) => {
-      const mine = name === shown
+      const mine = name === shown && !(refused && name !== acct)
       const color = name === acct ? 'claude' : mine ? 'suggestion' : undefined
       return (
         <Box key={`card-${name}`} flexDirection="column" gap="sm" paddingX={1} borderStyle="round"
@@ -507,7 +681,7 @@ export const register: Register = on => {
             <Text weight="regular" size="footnote" dimColor>{'This chat runs on  '}</Text>
             {nameOf(acct)}
           </Text>
-          {shown !== acct && <Text size="footnote" color="warning">{`Switching to ${nameOf(shown)} when this chat is idle`}</Text>}
+          {line && <Box key={`state-${line.kind}`}><Text size="footnote" color="warning">{line.text}</Text></Box>}
           {Select && choices.length > 0 && (
             <Select
               key="account"

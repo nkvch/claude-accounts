@@ -12,7 +12,7 @@ function fakeKeeper() {
     opts: [],
     trackCliOAuthToken(stream, opts) {
       keeper.opts.push(opts);
-      keeper.cliOAuthTokens.set(stream, { token: opts.spawnToken, pushed: "old", expiresAt: 1, pushSupported: true, spawnIdentity: "acc-1", spawnOrgId: "org-1" });
+      keeper.cliOAuthTokens.set(stream, { token: opts.spawnToken, pushed: "old", expiresAt: 1, pushSupported: true, spawnIdentity: "acc-1", spawnOrgId: "org-1", ...(opts.everyday && { everyday: true }) });
       return async () => { keeper.appAsks++; return "desktop-token"; };
     },
     appAsks: 0,
@@ -306,11 +306,59 @@ test("a desktop login that is never read ends the try", async () => {
   assert.strictEqual((await s.sw.swap("local_a", s.session, s.keeper, "default")).code, "login");
 });
 
-// Starts the app's own callback serves: [what, the start's options, setup's options]
-const APP_STARTS = [["ssh", { sshHostKey: "host" }], ["everyday", { everyday: true }], ["moves in place switched off", {}, { inPlace: false }]];
+// The app starts chats on an everyday login where the server has it on: another token kind, read by another call.
+function setupEveryday(account) {
+  const s = setup({ account });
+  s.keeper.getCcdSpawnCredentialWithMargin = async (opts, acc) => {
+    s.keeper.reads.push(["spawn", acc]);
+    return s.everydayAnswer ?? { result: { ok: true, token: "everyday-new" }, kind: "everyday" };
+  };
+  const stream = s.session.inputStream;
+  const env = { [VAR]: account === "default" ? "everyday-token" : "fake-cr" };
+  s.ask = s.sw.track("local_a", env, s.keeper, stream, { spawnToken: env[VAR], everyday: true }, "everyday-token");
+  const record = () => s.keeper.cliOAuthTokens.get(stream);
+  const move = async (name) => {
+    const done = s.sw.swap("local_a", s.session, s.keeper, name);
+    await tick();
+    s.session.answer();
+    return done;
+  };
+  return { ...s, s, env, record, move };
+}
 
-// Catches: the app's own long-lived tokens, or an ssh chat's, being replaced by ours.
-test("an ssh, everyday or switched-off start is left to the app", () => {
+// Catches: every move on an app with everyday logins falling back to a restart, which waits while the chat works.
+test("a chat on an everyday login moves to a subscription and back in the same process", async () => {
+  const { s, move, record } = setupEveryday("default");
+  assert.deepStrictEqual(await move("cr"), { ok: true });
+  assert.strictEqual(s.session.pushed.at(-1).variables[VAR], "fake-cr");
+  assert.strictEqual(record(), undefined, "the app pushes its renewed login into chats it still lists");
+  assert.deepStrictEqual(await move("default"), { ok: true });
+  assert.strictEqual(s.session.pushed.at(-1).variables[VAR], "everyday-new");
+  assert.strictEqual(record().everyday, true, "the app renews an everyday login only in a record marked so");
+});
+
+// Catches: a chat started on a subscription getting the app's full login back where the app gives chats an everyday one.
+test("a chat started on a subscription goes back to the everyday login, of its own account", async () => {
+  const { s, move } = setupEveryday("cr");
+  assert.deepStrictEqual(await move("default"), { ok: true });
+  assert.strictEqual(s.session.pushed.at(-1).variables[VAR], "everyday-new");
+  assert.deepStrictEqual(s.keeper.reads, [["spawn", { accountUuid: "acc-1", orgId: "org-1" }]]);
+});
+
+// Catches: a full login booked as an everyday one, which the app then neither renews nor recognises.
+test("when no everyday login is to be had the chat's record says so", async () => {
+  const { s, move, record } = setupEveryday("cr");
+  s.everydayAnswer = { result: { ok: true, token: "full-new" }, kind: "sessions" };
+  assert.deepStrictEqual(await move("default"), { ok: true });
+  assert.strictEqual(s.session.pushed.at(-1).variables[VAR], "full-new");
+  assert.strictEqual(record().everyday, undefined);
+});
+
+// Starts the app's own callback serves: [what, the start's options, setup's options]
+const APP_STARTS = [["ssh", { sshHostKey: "host" }], ["moves in place switched off", {}, { inPlace: false }]];
+
+// Catches: an ssh chat's token being replaced by ours.
+test("an ssh or switched-off start is left to the app", () => {
   for (const [what, opts, options] of APP_STARTS) {
     const s = setup(options);
     const env = {};
@@ -322,7 +370,7 @@ test("an ssh, everyday or switched-off start is left to the app", () => {
 });
 
 // Catches: such a start of a borrowed chat given the app's callback, which after a 401 moves it to the desktop login.
-test("an ssh, everyday or switched-off start of a borrowed chat gets no callback", () => {
+test("an ssh or switched-off start of a borrowed chat gets no callback", () => {
   for (const [what, opts, options] of APP_STARTS) {
     const s = setup({ account: "cr", ...options });
     assert.strictEqual(s.sw.track("local_a", { [VAR]: "fake-cr" }, s.keeper, {}, opts, "desktop-token"), undefined, what);

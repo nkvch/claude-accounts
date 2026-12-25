@@ -33,16 +33,20 @@ function create({ chosen, tokenFor, settingsOf = () => "", log, timeoutMs, inPla
     taken.delete(stream);
   }
 
-  // The desktop login of the account the process was started with, within the time limit of a push.
+  // The desktop login of the account the process was started with, within the time limit of a push. A process that ran
+  // on the app's everyday login (inference only, Remote Control asks for its own) gets that one back, if it is to be had.
   async function desktopLogin(keeper, record, personWaiting) {
     const { spawnIdentity: accountUuid, spawnOrgId: orgId } = record;
     const account = accountUuid && accountUuid !== "?" && orgId ? { accountUuid, orgId } : undefined;
     let timer;
     try {
-      const late = new Promise((done) => { timer = setTimeout(done, timeoutMs, { ok: false, reason: { type: "no answer" } }); });
-      return await Promise.race([keeper.getCcdOauthTokenWithMargin({ personWaiting }, account), late]);
+      const late = new Promise((done) => { timer = setTimeout(done, timeoutMs, { result: { ok: false, reason: { type: "no answer" } } }); });
+      const got = record.everyday && keeper.getCcdSpawnCredentialWithMargin
+        ? keeper.getCcdSpawnCredentialWithMargin({ personWaiting }, account)
+        : keeper.getCcdOauthTokenWithMargin({ personWaiting }, account).then((result) => ({ result, kind: "sessions" }));
+      return await Promise.race([got, late]);
     } catch (e) {
-      return { ok: false, reason: { type: e.name } };
+      return { result: { ok: false, reason: { type: e.name } } };
     } finally {
       clearTimeout(timer);
     }
@@ -71,7 +75,7 @@ function create({ chosen, tokenFor, settingsOf = () => "", log, timeoutMs, inPla
   function track(sid, env, keeper, stream, opts, desktopToken) {
     const borrowed = current(sid) !== "default";
     moving.delete(sid); // a new process: nothing of an earlier push is left
-    if (opts.sshHostKey !== undefined || opts.everyday || !inPlace()) return borrowed ? undefined : keeper.trackCliOAuthToken(stream, opts);
+    if (opts.sshHostKey !== undefined || !inPlace()) return borrowed ? undefined : keeper.trackCliOAuthToken(stream, opts);
     const appAsk = keeper.trackCliOAuthToken(stream, borrowed ? { ...opts, spawnToken: desktopToken } : opts);
     try {
       const record = keeper.cliOAuthTokens?.get(stream);
@@ -118,11 +122,12 @@ function create({ chosen, tokenFor, settingsOf = () => "", log, timeoutMs, inPla
     }
     const replaced = () => session.query !== query || session.inputStream !== stream;
 
-    let token;
+    let token, everyday;
     if (name === "default") {
-      const r = await desktopLogin(keeper, record, personWaiting);
+      const { result: r, kind } = await desktopLogin(keeper, record, personWaiting);
       if (!r.ok || !r.token) return { ok: false, code: "login", detail: `desktop login: ${r.reason?.type ?? "no token"}` };
       token = r.token;
+      everyday = kind === "everyday" || undefined;
     } else {
       token = tokenFor(name);
       if (!token) return { ok: false, code: "no-token" };
@@ -173,6 +178,7 @@ function create({ chosen, tokenFor, settingsOf = () => "", log, timeoutMs, inPla
       record.token = token;
       record.pushed = undefined;
       record.expiresAt = undefined;
+      record.everyday = everyday;
       putBack(keeper, stream, record);
       held.delete(sid);
     } else {
